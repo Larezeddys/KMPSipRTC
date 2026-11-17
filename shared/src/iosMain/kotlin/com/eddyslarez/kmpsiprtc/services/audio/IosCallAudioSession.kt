@@ -1,7 +1,7 @@
 package com.eddyslarez.kmpsiprtc.services.audio
 
-import cocoapods.WebRTC.RTCAudioSession
-import cocoapods.WebRTC.RTCAudioSessionConfiguration
+import WebRTC.RTCAudioSession
+import WebRTC.RTCAudioSessionConfiguration
 import com.eddyslarez.kmpsiprtc.platform.log
 import com.eddyslarez.kmpsiprtc.services.calls.MediaRecoveryPolicy
 import kotlinx.cinterop.ExperimentalForeignApi
@@ -213,10 +213,10 @@ object IosCallAudioSession {
         webRtcDefaultsApplied = true
         try {
             val configuration = RTCAudioSessionConfiguration.webRTCConfiguration()
-            configuration.category = AVAudioSessionCategoryPlayAndRecord
+            AVAudioSessionCategoryPlayAndRecord?.let { configuration.category = it }
             configuration.categoryOptions =
                 AVAudioSessionCategoryOptionAllowBluetooth or AVAudioSessionCategoryOptionAllowBluetoothA2DP
-            configuration.mode = AVAudioSessionModeVoiceChat
+            AVAudioSessionModeVoiceChat?.let { configuration.mode = it }
             RTCAudioSessionConfiguration.setWebRTCConfiguration(configuration)
         } catch (e: Exception) {
             log.w(TAG) { "No se pudo fijar la configuración de audio de WebRTC: ${e.message}" }
