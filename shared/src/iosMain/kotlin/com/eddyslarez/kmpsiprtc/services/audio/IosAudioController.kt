@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.concurrent.Volatile
+import platform.darwin.NSObjectProtocol
 
 @OptIn(ExperimentalForeignApi::class)
 class IosAudioController(
@@ -28,7 +29,25 @@ class IosAudioController(
 
         /** Ventana en la que se ignoran cambios de ruta provocados por una re-aplicacion. */
         const val REAPPLY_COOLDOWN_MS = 600L
+
+        /** Tras empezar la llamada o activar CallKit, iOS renegocia la ruta durante unos segundos. */
+        const val ROUTE_SETTLE_WINDOW_MS = 5_000L
+
+        // AVAudioSessionRouteChangeReason, valores crudos del SDK.
+        const val ROUTE_REASON_NEW_DEVICE_AVAILABLE = 1uL
+        const val ROUTE_REASON_OLD_DEVICE_UNAVAILABLE = 2uL
+        const val ROUTE_REASON_OVERRIDE = 4uL
+
+        val ACCESSORY_ROUTES = setOf(
+            AudioUnitTypes.BLUETOOTH, AudioUnitTypes.HEADSET, AudioUnitTypes.HEADPHONES
+        )
     }
+
+    private var routeObserver: NSObjectProtocol? = null
+    private val pendingRouteReasons = mutableSetOf<ULong>()
+    private val routeReasonsLock = NSLock()
+    @Volatile
+    private var callStartUptime: Double = -1.0
 
     private val TAG = "IosAudioController"
     private val coroutineScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
@@ -83,26 +102,69 @@ class IosAudioController(
     }
 
     private fun setupAudioRouteChangeObserver() {
-        val notificationCenter = NSNotificationCenter.defaultCenter
-
-        notificationCenter.addObserverForName(
+        if (routeObserver != null) return
+        routeObserver = NSNotificationCenter.defaultCenter.addObserverForName(
             name = AVAudioSessionRouteChangeNotification,
             `object` = null,
             queue = null
         ) { notification ->
-            log.d(TAG) { "Audio route changed" }
+            val reason = (notification?.userInfo?.get(AVAudioSessionRouteChangeReasonKey) as? NSNumber)
+                ?.unsignedLongValue
+            log.d(TAG) { "Audio route changed (reason=$reason)" }
+            if (reason != null) {
+                routeReasonsLock.lock()
+                try { pendingRouteReasons.add(reason) } finally { routeReasonsLock.unlock() }
+            }
             // Debounce: cancelar job anterior si llega otro cambio rapido
             routeChangeJob?.cancel()
             routeChangeJob = coroutineScope.launch {
                 delay(300)
+                routeReasonsLock.lock()
+                val reasons = try {
+                    pendingRouteReasons.toSet().also { pendingRouteReasons.clear() }
+                } finally {
+                    routeReasonsLock.unlock()
+                }
                 scanDevices()
-                // Re-asentar la ruta pedida: iOS acaba de renegociar (activacion de la
-                // sesion, CallKit, o AirPods saltando de A2DP a HFP) y sin esto la
-                // seleccion del usuario se perdia en silencio.
-                reapplyDesiredRouteIfNeeded()
+                followOrReapplyRoute(reasons)
                 onDeviceChanged(getCurrentOutputDevice())
             }
         }
+    }
+
+    /**
+     * Decide si un cambio de ruta es una renegociación de iOS (se re-asienta la ruta pedida) o
+     * una decisión del usuario o del sistema (se adopta). Re-asentar fuera del arranque deshacía
+     * lo que el usuario elegía en la pantalla de CallKit, en el Centro de control o en CarPlay.
+     */
+    private fun followOrReapplyRoute(reasons: Set<ULong>) {
+        val wanted = desiredRoute ?: return
+        if (isReapplyingRoute) return
+        val current = getActiveRoute() ?: return
+        if (current == wanted) return
+
+        val accessoryRemoved = ROUTE_REASON_OLD_DEVICE_UNAVAILABLE in reasons
+        val accessoryAdded = ROUTE_REASON_NEW_DEVICE_AVAILABLE in reasons && current in ACCESSORY_ROUTES
+        val userOverride = ROUTE_REASON_OVERRIDE in reasons
+        val settling = isRouteSettling()
+
+        if (accessoryRemoved || accessoryAdded || userOverride || !settling) {
+            log.d(TAG) { "Ruta $wanted -> $current adoptada (motivos=$reasons, arranque=$settling)" }
+            desiredRoute = current
+            bluetoothRetryJob?.cancel()
+            return
+        }
+        // Re-asentar la ruta pedida: iOS acaba de renegociar (activacion de la
+        // sesion, CallKit, o AirPods saltando de A2DP a HFP) y sin esto la
+        // seleccion del usuario se perdia en silencio.
+        reapplyDesiredRouteIfNeeded()
+    }
+
+    private fun isRouteSettling(): Boolean {
+        val now = NSProcessInfo.processInfo.systemUptime
+        val window = ROUTE_SETTLE_WINDOW_MS / 1_000.0
+        fun recent(mark: Double) = mark >= 0.0 && now - mark < window
+        return recent(callStartUptime) || recent(IosCallAudioSession.lastActivationUptime)
     }
 
     fun startForCall() {
@@ -111,12 +173,15 @@ class IosAudioController(
             return
         }
 
-        log.d(TAG) { "🔊 Starting audio for call" }
+        log.d(TAG) { "🔊 Starting audio for call (CallKit=${IosCallAudioSession.isSystemManaged})" }
 
         val audioSession = AVAudioSession.sharedInstance()
         savedAudioCategory = audioSession.category
+        callStartUptime = NSProcessInfo.processInfo.systemUptime
 
-        if (!configureAudioSession()) {
+        if (IosCallAudioSession.prepareForCall()) {
+            audioSessionConfigured = true
+        } else {
             log.w(TAG) { "Failed to configure audio session (CallKit may activate it later)" }
         }
 
@@ -127,30 +192,30 @@ class IosAudioController(
         log.d(TAG) { "✅ Audio started" }
     }
 
+    /**
+     * Fin de una llamada. Con CallKit la sesión es del sistema (y puede seguir otra llamada):
+     * solo se olvida la ruta pedida. Sin CallKit se restaura la categoría y se desactiva.
+     */
     fun stop() {
         if (!isStarted) return
 
         log.d(TAG) { "🔇 Stopping audio" }
 
-        val audioSession = AVAudioSession.sharedInstance()
-
-        // Restaurar categoría anterior
-        savedAudioCategory?.let { category ->
-            try {
-                audioSession.setCategory(category, null)
-            } catch (e: Exception) {
-                log.w(TAG) { "Error restoring audio category: ${e.message}" }
+        if (!IosCallAudioSession.isSystemManaged) {
+            val audioSession = AVAudioSession.sharedInstance()
+            savedAudioCategory?.let { category ->
+                try {
+                    audioSession.setCategory(category, null)
+                } catch (e: Exception) {
+                    log.w(TAG) { "Error restoring audio category: ${e.message}" }
+                }
             }
-        }
-
-        try {
-            audioSession.setActive(false, null)
-        } catch (e: Exception) {
-            log.w(TAG) { "Error deactivating audio session: ${e.message}" }
+            IosCallAudioSession.releaseAfterCall()
         }
 
         isStarted = false
         audioSessionConfigured = false
+        callStartUptime = -1.0
         // La ruta pedida es por llamada: no debe sobrevivir a la siguiente.
         desiredRoute = null
         isReapplyingRoute = false
@@ -162,57 +227,11 @@ class IosAudioController(
     fun dispose() {
         stop()
 
-        // Remover observers
-        NSNotificationCenter.defaultCenter.removeObserver(this)
+        routeObserver?.let { NSNotificationCenter.defaultCenter.removeObserver(it) }
+        routeObserver = null
 
         coroutineScope.cancel()
         log.d(TAG) { "AudioController disposed" }
-    }
-
-    // ==================== AUDIO SESSION MANAGEMENT ====================
-
-    private fun configureAudioSession(): Boolean {
-        return try {
-            val audioSession = AVAudioSession.sharedInstance()
-
-            // Configurar categoría para llamadas de voz.
-            // Las opciones DEBEN coincidir con las que aplica la app en el callback
-            // didActivateAudioSession de CallKit (AllowBluetooth + AllowBluetoothA2DP).
-            // Cuando diferian, la ultima configuracion en ejecutarse ganaba y el
-            // comportamiento con AirPods dependia del timing: unas veces enrutaba y
-            // otras no.
-            val success1 = audioSession.setCategory(
-                AVAudioSessionCategoryPlayAndRecord,
-                AVAudioSessionCategoryOptionAllowBluetooth or
-                        AVAudioSessionCategoryOptionAllowBluetoothA2DP,
-                null
-            )
-            if (!success1) {
-                log.e(TAG) { "Failed to set audio category" }
-                return false
-            }
-
-            // Configurar modo de voz
-            val success2 = audioSession.setMode(AVAudioSessionModeVoiceChat, null)
-            if (!success2) {
-                log.e(TAG) { "Failed to set audio mode" }
-                return false
-            }
-
-            // Activar sesión
-            val success3 = audioSession.setActive(true, null)
-            if (!success3) {
-                log.e(TAG) { "Failed to activate audio session" }
-                return false
-            }
-
-            audioSessionConfigured = true
-            log.d(TAG) { "✅ Audio session configured" }
-            true
-        } catch (e: Exception) {
-            log.e(TAG) { "Exception configuring audio session: ${e.message}" }
-            false
-        }
     }
 
     // ==================== DEVICE MANAGEMENT ====================
@@ -261,9 +280,14 @@ class IosAudioController(
                     val hfpInput = audioSession.availableInputs
                         ?.mapNotNull { it as? AVAudioSessionPortDescription }
                         ?.firstOrNull { it.portType == AVAudioSessionPortBluetoothHFP }
+                    val carPlayActive = audioSession.currentRoute.outputs.any {
+                        (it as? AVAudioSessionPortDescription)?.portType == AVAudioSessionPortCarAudio
+                    }
                     if (hfpInput != null) {
                         audioSession.setPreferredInput(hfpInput, null)
                         log.d(TAG) { "✅ Switched to BLUETOOTH (preferredInput=${hfpInput.portName})" }
+                    } else if (carPlayActive) {
+                        log.d(TAG) { "✅ CarPlay: el sistema ya enruta entrada y salida al coche" }
                     } else {
                         // Sin puerto HFP todavia. Es lo normal con AirPods: al empezar la
                         // llamada siguen en A2DP (perfil de media, sin microfono) y solo
@@ -319,6 +343,8 @@ class IosAudioController(
             AVAudioSessionPortBuiltInReceiver -> AudioUnitTypes.EARPIECE
             AVAudioSessionPortBluetoothHFP -> AudioUnitTypes.BLUETOOTH
             AVAudioSessionPortBluetoothA2DP -> AudioUnitTypes.BLUETOOTH
+            AVAudioSessionPortBluetoothLE -> AudioUnitTypes.BLUETOOTH
+            AVAudioSessionPortCarAudio -> AudioUnitTypes.BLUETOOTH
             AVAudioSessionPortHeadphones -> AudioUnitTypes.HEADPHONES
             AVAudioSessionPortHeadsetMic -> AudioUnitTypes.HEADSET
             else -> AudioUnitTypes.EARPIECE
@@ -352,6 +378,8 @@ class IosAudioController(
             when (port?.portType) {
                 AVAudioSessionPortHeadphones -> routes.add(AudioUnitTypes.HEADPHONES)
                 AVAudioSessionPortHeadsetMic -> routes.add(AudioUnitTypes.HEADSET)
+                AVAudioSessionPortBluetoothLE,
+                AVAudioSessionPortCarAudio -> routes.add(AudioUnitTypes.BLUETOOTH)
             }
         }
 
@@ -556,7 +584,8 @@ class IosAudioController(
                     val pt = port.portType ?: return@let
                     when (pt) {
                         AVAudioSessionPortBluetoothA2DP,
-                        AVAudioSessionPortBluetoothLE -> {
+                        AVAudioSessionPortBluetoothLE,
+                        AVAudioSessionPortCarAudio -> {
                             if (seenDescriptors.add(pt)) {
                                 newDevices.add(createBluetoothDevice(port, currentOutputPort))
                             }

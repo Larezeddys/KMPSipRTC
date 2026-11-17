@@ -9,7 +9,8 @@ package com.eddyslarez.kmpsiprtc.services.matrix
  * Por plataforma:
  *  - Android: `context.filesDir.absolutePath + "/matrix"`
  *  - iOS: `NSDocumentDirectory + "/matrix"`
- *  - JVM Desktop: `System.getProperty("user.home") + "/.mcn-softphone/matrix"`
+ *  - JVM Desktop: `~/.mcn-softphone/matrix` si ya tiene datos; si no, `matrix` dentro de
+ *    `DesktopDataDirs.baseDir()`
  *
  * El directorio se crea si no existe. La función es idempotente y rápida —
  * pensada para llamarse en cada `MatrixManager.login()` sin caché manual.

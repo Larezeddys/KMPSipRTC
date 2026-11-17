@@ -8,11 +8,13 @@ import com.eddyslarez.kmpsiprtc.data.models.CallErrorReason
 import com.eddyslarez.kmpsiprtc.data.models.CallState
 import com.eddyslarez.kmpsiprtc.data.models.CallTypes
 import com.eddyslarez.kmpsiprtc.data.models.DtmfRequest
+import com.eddyslarez.kmpsiprtc.data.models.WebRtcConnectionState
 import com.eddyslarez.kmpsiprtc.platform.KFile
 import com.eddyslarez.kmpsiprtc.platform.calculateMD5
 import com.eddyslarez.kmpsiprtc.platform.log
 import com.eddyslarez.kmpsiprtc.services.calls.CallHoldManager
 import com.eddyslarez.kmpsiprtc.services.calls.CallStateManager
+import com.eddyslarez.kmpsiprtc.services.calls.MediaRecoveryPolicy
 import com.eddyslarez.kmpsiprtc.services.calls.MultiCallManager
 import com.eddyslarez.kmpsiprtc.services.matrix.MatrixManager
 import com.eddyslarez.kmpsiprtc.services.sip.SipMessageHandler
@@ -24,6 +26,7 @@ import com.eddyslarez.kmpsiprtc.utils.generateSipTag
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -980,11 +983,84 @@ class CallManager(
         scope.cancel()
     }
 
+    private var mediaRecoveryJob: Job? = null
+
+    /**
+     * La PeerConnection perdió la ruta de medios. Con [MediaRecoveryPolicy.enabled], una sola
+     * llamada activa y sin espera, se rehace la PeerConnection y se envía un re-INVITE con la
+     * oferta nueva, por el mismo camino que la reanudación con PC recreada. Con `failed=false`
+     * (DISCONNECTED) se espera antes por si ICE se recupera solo.
+     */
+    fun handleWebRtcMediaLost(failed: Boolean) {
+        if (!MediaRecoveryPolicy.enabled || isResettingPeerConnection) return
+        if (mediaRecoveryJob?.isActive == true) return
+        mediaRecoveryJob = scope.launch {
+            if (!failed) delay(MediaRecoveryPolicy.DISCONNECTED_GRACE_MS)
+            repeat(MediaRecoveryPolicy.MAX_ATTEMPTS) { attempt ->
+                if (webRtcManager.getConnectionState() == WebRtcConnectionState.CONNECTED) return@launch
+                val call = recoverableCall() ?: return@launch
+                if (!awaitSignaling()) {
+                    log.w(TAG) { "[MEDIA] sin señalización SIP para renegociar ${call.callId}" }
+                    return@launch
+                }
+                log.w(TAG) { "[MEDIA] renegociando ${call.callId} tras perder la red (intento ${attempt + 1})" }
+                renegotiateMedia(call)
+                delay(MediaRecoveryPolicy.ANSWER_WAIT_MS)
+                if (MultiCallManager.getCallState(call.callId)?.state == CallState.RESUMING) {
+                    MultiCallManager.updateCallState(call.callId, CallState.STREAMS_RUNNING)
+                }
+            }
+        }
+    }
+
+    private fun recoverableCall(): CallData? {
+        val active = MultiCallManager.getActiveCalls()
+        if (active.size != 1) return null
+        val call = active.first()
+        if (call.callType == CallType.MATRIX_INTERNAL || call.isOnHold == true) return null
+        val state = MultiCallManager.getCallState(call.callId)?.state
+        return call.takeIf { state == CallState.STREAMS_RUNNING || state == CallState.CONNECTED }
+    }
+
+    private suspend fun awaitSignaling(): Boolean {
+        var waited = 0L
+        while (waited < MediaRecoveryPolicy.SIGNALING_WAIT_MS) {
+            val registered = sipCoreManager.currentAccountInfo?.isRegistered?.value == true
+            val socketUp = runCatching { sipCoreManager.sharedWebSocketManager.isConnected() }.getOrDefault(false)
+            if (registered && socketUp) return true
+            delay(500)
+            waited += 500
+        }
+        return false
+    }
+
+    private suspend fun renegotiateMedia(call: CallData) {
+        val accountInfo = sipCoreManager.currentAccountInfo ?: return
+        // RESUMING solo por llamada (sin notificar a la UI): el 200 OK del re-INVITE aplica la
+        // respuesta en ese estado y devuelve la llamada a STREAMS_RUNNING.
+        MultiCallManager.updateCallState(call.callId, CallState.RESUMING)
+        val route = runCatching { webRtcManager.getActiveAudioRoute() }.getOrNull()
+        isResettingPeerConnection = true
+        try {
+            webRtcManager.closePeerConnection()
+            delay(300)
+        } finally {
+            isResettingPeerConnection = false
+        }
+        val offer = audioManager.createOffer()
+        // La PeerConnection nueva vuelve a la ruta por defecto: conservar altavoz o Bluetooth.
+        route?.let { runCatching { webRtcManager.setActiveAudioRoute(it) } }
+        holdManagersMutex.withLock { callHoldManagers.remove(call.callId) }
+        call.localSdp = offer
+        messageHandler.sendReInvite(accountInfo, call, offer)
+    }
+
     /**
      * handleWebRtcConnected - con guard para llamadas Matrix y recreación intencional de PC
      */
     @OptIn(ExperimentalTime::class)
     fun handleWebRtcConnected() {
+        if (!isResettingPeerConnection) mediaRecoveryJob?.cancel()
         // Guard: ignorar eventos durante recreación intencional de PeerConnection
         if (isResettingPeerConnection) {
             log.d(TAG) { "handleWebRtcConnected: ignorando evento durante recreación de PC" }

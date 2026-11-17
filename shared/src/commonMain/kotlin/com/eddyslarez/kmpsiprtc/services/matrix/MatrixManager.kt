@@ -29,13 +29,27 @@ import net.folivo.trixnity.client.store.roomId
 import net.folivo.trixnity.client.store.sender
 import net.folivo.trixnity.client.store.eventId
 import net.folivo.trixnity.client.store.originTimestamp
+import net.folivo.trixnity.client.store.joinedMemberCount
+import net.folivo.trixnity.client.store.invitedMemberCount
 import net.folivo.trixnity.client.store.TimelineEvent
 import net.folivo.trixnity.utils.toByteArrayFlow
+import net.folivo.trixnity.core.ClientEventEmitter
 import net.folivo.trixnity.core.model.EventId
 import net.folivo.trixnity.core.model.UserId
 import net.folivo.trixnity.core.model.RoomId
+import net.folivo.trixnity.core.model.events.ClientEvent
+import net.folivo.trixnity.core.model.events.RedactedEventContent
+import net.folivo.trixnity.core.model.events.RoomEventContent
+import net.folivo.trixnity.core.model.events.m.room.EncryptedMessageEventContent
+import net.folivo.trixnity.client.room.decrypt
 import net.folivo.trixnity.core.model.events.m.RelatesTo
 import net.folivo.trixnity.core.model.events.m.room.RoomMessageEventContent
+import net.folivo.trixnity.core.model.events.m.room.EncryptedFile
+import net.folivo.trixnity.clientserverapi.model.media.FileTransferProgress
+import net.folivo.trixnity.clientserverapi.model.rooms.GetEvents
+import net.folivo.trixnity.clientserverapi.model.server.Search
+import net.folivo.trixnity.clientserverapi.model.users.Filters
+import kotlinx.serialization.json.JsonObject
 import net.folivo.trixnity.core.model.events.m.room.RedactionEventContent
 import net.folivo.trixnity.core.model.events.m.room.Membership
 import net.folivo.trixnity.core.model.events.m.room.CreateEventContent
@@ -212,6 +226,7 @@ class MatrixManager(
     val roomManager: MatrixRoomManager = MatrixRoomManager({ matrixClient }, config)
 
     private val TAG = "MatrixManager"
+    private val EVENT_DECRYPT_TIMEOUT = 10.seconds
     private val HTML_FORMAT = "org.matrix.custom.html"
     private val CALL_VERSION = "1"
     private val CALL_LIFETIME = 60000L // 60 segundos para que expire el invite
@@ -256,6 +271,9 @@ class MatrixManager(
 
     private val _messages = MutableStateFlow<Map<String, List<MatrixMessage>>>(emptyMap())
     val messages: StateFlow<Map<String, List<MatrixMessage>>> = _messages.asStateFlow()
+
+    private val _highlightCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
+    private var highlightCountsUnsubscribe: (() -> Unit)? = null
 
     // Mensajes entrantes EN VIVO (de otros usuarios), para notificaciones locales.
     // Solo emite desde el observer de sync (no en la carga histórica).
@@ -359,6 +377,7 @@ class MatrixManager(
         followedRoom = null
         spaceChildJobs.values.forEach { it.cancel() }
         spaceChildJobs.clear()
+        stopHighlightCounts()
 
         runCatching { matrixClient?.close() }
             .onFailure { log.w(TAG) { "No se pudo cerrar el cliente Matrix anterior: ${it.message}" } }
@@ -1092,6 +1111,7 @@ class MatrixManager(
             syncWatchdogJob = null
             syncConnectionJob?.cancel()
             syncConnectionJob = null
+            stopHighlightCounts()
             // Si el server rechaza el logout (token caducado, sin red), la
             // limpieza local debe ocurrir igualmente.
             runCatching { kotlinx.coroutines.withTimeoutOrNull(3_000) { matrixClient?.logout() } }
@@ -1193,9 +1213,43 @@ class MatrixManager(
     /**
      * Observa cambios en Matrix (rooms, mensajes, eventos de llamada)
      */
+    private fun highlightCountsPath() = "${matrixStoragePath()}/highlight_counts.json".toPath()
+
+    private fun startHighlightCounts(client: MatrixClient) {
+        highlightCountsUnsubscribe?.invoke()
+        _highlightCounts.value = runCatching {
+            MatrixHighlightCounts.decode(FileSystem.SYSTEM.read(highlightCountsPath()) { readUtf8() })
+        }.getOrDefault(emptyMap())
+        highlightCountsUnsubscribe = client.api.sync.subscribe(ClientEventEmitter.Priority.AFTER_DEFAULT) { syncEvents ->
+            val syncRooms = syncEvents.syncResponse.room ?: return@subscribe
+            val current = _highlightCounts.value
+            val next = MatrixHighlightCounts.merge(
+                current = current,
+                joined = syncRooms.join.orEmpty().entries.associate { (roomId, joinedRoom) ->
+                    roomId.full to joinedRoom.unreadNotifications?.highlightCount
+                },
+                left = syncRooms.leave.orEmpty().keys.map { it.full },
+            )
+            if (next !== current) {
+                _highlightCounts.value = next
+                runCatching {
+                    FileSystem.SYSTEM.write(highlightCountsPath()) { writeUtf8(MatrixHighlightCounts.encode(next)) }
+                }.onFailure { log.w(TAG) { "No se pudo guardar highlight_counts: ${it.message}" } }
+            }
+        }
+    }
+
+    private fun stopHighlightCounts() {
+        highlightCountsUnsubscribe?.invoke()
+        highlightCountsUnsubscribe = null
+        _highlightCounts.value = emptyMap()
+    }
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private fun observeMatrixChanges() {
         val client = matrixClient ?: return
+
+        startHighlightCounts(client)
 
         // Sincronizar salas silenciadas (push rules) al iniciar sesión
         scope.launch { refreshMutedRooms() }
@@ -1222,7 +1276,12 @@ class MatrixManager(
                         // `_messages` (un único StateFlow, ligero) y con `_spaceChildren`
                         // (jerarquía de grupos). Así el preview y los hijos de un grupo se
                         // actualizan reactivamente SIN crear un flow pesado por sala.
-                        combine(roomFlow, _messages, _spaceChildren) { room, messagesMap, spaceChildren ->
+                        combine(
+                            roomFlow,
+                            _messages,
+                            _spaceChildren,
+                            _highlightCounts,
+                        ) { room, messagesMap, spaceChildren, highlightCounts ->
                             room?.let {
                                 // ¿Es un Space (grupo) en lugar de una sala de chat?
                                 val isSpace = it.createEventContent?.type is CreateEventContent.RoomType.Space
@@ -1270,6 +1329,8 @@ class MatrixManager(
                                     lastMessageTime = cachedLast?.timestamp,
                                     isSpace = isSpace,
                                     childRoomIds = if (isSpace) spaceChildren[roomId.full].orEmpty() else emptyList(),
+                                    highlightCount = highlightCounts[roomId.full] ?: 0,
+                                    memberCount = ((it.joinedMemberCount ?: 0L) + (it.invitedMemberCount ?: 0L)).toInt(),
                                 )
                             }
                         }
@@ -1657,76 +1718,88 @@ class MatrixManager(
             return
         }
 
-        // 2) Relaciones reply / thread para el modelo.
-        val rawContent = (content as? RoomMessageEventContent.Unknown)?.raw
-        val rawRelation = rawContent?.get("m.relates_to") as? kotlinx.serialization.json.JsonObject
-        val rawReplyTo = ((rawRelation?.get("m.in_reply_to") as? kotlinx.serialization.json.JsonObject)
-            ?.get("event_id") as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
-        val replyToEventId = when (relatesTo) {
-            is RelatesTo.Reply -> relatesTo.replyTo.eventId.full
-            is RelatesTo.Thread -> relatesTo.replyTo?.eventId?.full
-            else -> rawReplyTo
-        }
-        val threadRootId = (relatesTo as? RelatesTo.Thread)?.eventId?.full
-        val chainRoot = ((rawContent?.get("com.backoffice.chain") as? kotlinx.serialization.json.JsonObject)
-            ?.get("root") as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
-        val reactionRequired = rawContent?.get("com.backoffice.reaction_required") as? kotlinx.serialization.json.JsonObject
-        val reactionRequiredTerm = (reactionRequired?.get("term") as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
-        val reactionRequiredDue = (reactionRequired?.get("due") as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
-        val isDutyMessage = (rawContent?.get("com.backoffice.duty") as? kotlinx.serialization.json.JsonPrimitive)
-            ?.booleanOrNull == true
-        val mentionedUsers = content.mentions?.users?.mapTo(mutableSetOf()) { it.full }.orEmpty()
-        val mentionsRoom = content.mentions?.room == true
+        // 2) Relaciones reply / thread y marcas de BackOffice para el modelo.
+        val fields = roomMessageFields(content)
+        val media = fields.media
 
-        val msgType = when (content.type) {
-            "m.image" -> MessageType.IMAGE
-            "m.video" -> MessageType.VIDEO
-            "m.audio" -> MessageType.AUDIO
-            "m.file" -> MessageType.FILE
-            "m.notice" -> MessageType.NOTICE
-            else -> MessageType.TEXT // m.text, m.emote, etc.
-        }
-
-        if (msgType == MessageType.TEXT || msgType == MessageType.NOTICE) {
-            val textBased = content as? RoomMessageEventContent.TextBased
+        if (media == null) {
             upsertTextMessage(
                 roomId = roomId,
                 eventId = eventId,
                 senderId = senderId,
-                body = content.body,
+                body = fields.body,
                 timestamp = timestamp,
-                type = msgType,
-                replyToEventId = replyToEventId,
-                threadRootId = threadRootId,
-                formattedBody = textBased?.formattedBody ?: (content as? RoomMessageEventContent.Unknown)?.formattedBody,
-                format = textBased?.format ?: (content as? RoomMessageEventContent.Unknown)?.format,
-                mentionedUserIds = mentionedUsers,
-                mentionsRoom = mentionsRoom,
-                backofficeChainRoot = chainRoot,
-                reactionRequiredTerm = reactionRequiredTerm,
-                reactionRequiredDue = reactionRequiredDue,
-                isDutyMessage = isDutyMessage,
+                type = fields.type,
+                replyToEventId = fields.replyToEventId,
+                threadRootId = fields.threadRootId,
+                formattedBody = fields.formattedBody,
+                format = fields.format,
+                mentionedUserIds = fields.mentionedUserIds,
+                mentionsRoom = fields.mentionsRoom,
+                backofficeChainRoot = fields.chainRoot,
+                reactionRequiredTerm = fields.reactionRequiredTerm,
+                reactionRequiredDue = fields.reactionRequiredDue,
+                isDutyMessage = fields.isDutyMessage,
+                backofficeContent = fields.backofficeContent,
             )
         } else {
-            // Resolver el mxc:// real de la media (FileBased) para descarga/preview.
             // En salas CIFRADAS la media viaja como `file` (EncryptedFile) y `url`
             // es null — exponemos el mxc del file para que la UI sepa que hay
             // media; la descarga descifrada va por getMediaBytesForEvent().
-            val fileBased = content as? RoomMessageEventContent.FileBased
-            val mxc = fileBased?.url ?: fileBased?.file?.url
-            val realName = fileBased?.fileName ?: content.body
             upsertMediaMessage(
                 roomId = roomId,
                 eventId = eventId,
                 senderId = senderId,
                 timestamp = timestamp,
-                type = msgType,
-                mxcUrl = mxc,
-                fileName = realName,
-                replyToEventId = replyToEventId,
-                threadRootId = threadRootId,
+                type = fields.type,
+                mxcUrl = media.mxcUrl,
+                fileName = media.fileName,
+                replyToEventId = fields.replyToEventId,
+                threadRootId = fields.threadRootId,
+                fields = fields,
             )
         }
+    }
+
+    /** Mensaje para un evento leído del servidor; no toca la caché del timeline. */
+    private fun messageFromFields(
+        roomId: String,
+        eventId: String,
+        senderId: String,
+        timestamp: Long,
+        fields: RoomMessageFields,
+    ): MatrixMessage {
+        val media = fields.media
+        return MatrixMessage(
+            id = eventId,
+            roomId = roomId,
+            senderId = senderId,
+            senderDisplayName = extractDisplayName(senderId),
+            content = media?.fileName ?: fields.body,
+            timestamp = timestamp,
+            type = fields.type,
+            mediaUrl = media?.mxcUrl?.let { resolveMxcToHttpUrl(it) },
+            mxcUrl = media?.mxcUrl,
+            fileName = media?.fileName,
+            replyToEventId = fields.replyToEventId,
+            threadRootId = fields.threadRootId,
+            formattedBody = if (media == null) fields.formattedBody else null,
+            format = if (media == null) fields.format else null,
+            mentionedUserIds = fields.mentionedUserIds,
+            mentionsRoom = fields.mentionsRoom,
+            backofficeChainRoot = fields.chainRoot,
+            reactionRequiredTerm = fields.reactionRequiredTerm,
+            reactionRequiredDue = fields.reactionRequiredDue,
+            isDutyMessage = fields.isDutyMessage,
+            backofficeContent = fields.backofficeContent,
+            mimeType = media?.mimeType,
+            fileSize = media?.size,
+            mediaWidth = media?.width,
+            mediaHeight = media?.height,
+            caption = media?.caption,
+            captionFormattedBody = media?.captionFormattedBody,
+            isMediaEncrypted = media?.encrypted == true,
+        )
     }
 
     /**
@@ -1761,6 +1834,7 @@ class MatrixManager(
         fileName: String,
         replyToEventId: String? = null,
         threadRootId: String? = null,
+        fields: RoomMessageFields? = null,
     ) {
         val current = _messages.value[roomId] ?: emptyList()
         if (current.any { it.id == eventId }) return
@@ -1780,6 +1854,20 @@ class MatrixManager(
             fileName = fileName,
             replyToEventId = replyToEventId,
             threadRootId = threadRootId,
+            mentionedUserIds = fields?.mentionedUserIds.orEmpty(),
+            mentionsRoom = fields?.mentionsRoom == true,
+            backofficeChainRoot = fields?.chainRoot,
+            reactionRequiredTerm = fields?.reactionRequiredTerm,
+            reactionRequiredDue = fields?.reactionRequiredDue,
+            isDutyMessage = fields?.isDutyMessage == true,
+            backofficeContent = fields?.backofficeContent,
+            mimeType = fields?.media?.mimeType,
+            fileSize = fields?.media?.size,
+            mediaWidth = fields?.media?.width,
+            mediaHeight = fields?.media?.height,
+            caption = fields?.media?.caption,
+            captionFormattedBody = fields?.media?.captionFormattedBody,
+            isMediaEncrypted = fields?.media?.encrypted == true,
         )
 
         // Reemplazar optimista local. NO exigimos igualdad de fileName: el nombre
@@ -1828,7 +1916,18 @@ class MatrixManager(
                 log.w(TAG) { "getMediaBytesForEvent: evento $eventId no disponible" }
                 return null
             }
-            val content = ev.content?.getOrNull() as? RoomMessageEventContent.FileBased ?: return null
+            val eventContent = ev.content?.getOrNull()
+            if (eventContent is RoomMessageEventContent.Unknown) {
+                val rawFile = eventContent.raw.objectField("file")?.let {
+                    runCatching { json.decodeFromJsonElement(EncryptedFile.serializer(), it) }.getOrNull()
+                }
+                return if (rawFile != null) {
+                    client.media.getEncryptedMedia(rawFile).getOrThrow().toByteArray(maxSize = maxSize)
+                } else {
+                    eventContent.raw.stringField("url")?.let { fileManager.getMediaBytes(it, maxSize) }
+                }
+            }
+            val content = eventContent as? RoomMessageEventContent.FileBased ?: return null
             val encrypted = content.file
             if (encrypted != null) {
                 client.media.getEncryptedMedia(encrypted).getOrThrow().toByteArray(maxSize = maxSize)
@@ -1882,6 +1981,7 @@ class MatrixManager(
         reactionRequiredTerm: String? = null,
         reactionRequiredDue: String? = null,
         isDutyMessage: Boolean = false,
+        backofficeContent: String? = null,
     ) {
         val current = _messages.value[roomId] ?: emptyList()
 
@@ -1906,6 +2006,7 @@ class MatrixManager(
             reactionRequiredTerm = reactionRequiredTerm,
             reactionRequiredDue = reactionRequiredDue,
             isDutyMessage = isDutyMessage,
+            backofficeContent = backofficeContent,
         )
 
         // 2) Buscar optimista local del mismo sender+content+timestamp cercano
@@ -2656,9 +2757,301 @@ class MatrixManager(
                         count = events.size,
                         reactedByMe = events.any { it.sender.full == myUserId },
                         reactionEventIds = events.map { it.eventId.full },
+                        senders = events.map { it.sender.full },
                     )
                 }
             }
+    }
+
+    /** Lee un evento del servidor (`GET /rooms/{roomId}/event/{eventId}`) sin tocar la caché del timeline. */
+    suspend fun fetchRoomEvent(roomId: String, eventId: String): Result<MatrixEventLookup> {
+        val client = matrixClient ?: return Result.failure(IllegalStateException("Not logged in"))
+        _messages.value[roomId]?.firstOrNull { it.id == eventId }?.let { return Result.success(MatrixEventLookup.Found(it)) }
+        return try {
+            storedEventLookup(client, roomId, eventId)?.let { return Result.success(it) }
+            val event = client.api.room.getEvent(RoomId(roomId), EventId(eventId)).getOrThrow()
+            val lookup = when (val content = readableContent(client, event)) {
+                null -> throw IllegalStateException("Event could not be decrypted")
+                is RedactedEventContent -> MatrixEventLookup.Redacted
+                is RoomMessageEventContent ->
+                    if (content.relatesTo is RelatesTo.Replace) MatrixEventLookup.NotAMessage
+                    else MatrixEventLookup.Found(messageFromRoomEvent(event, content))
+                else -> MatrixEventLookup.NotAMessage
+            }
+            Result.success(lookup)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.w(TAG) { "fetchRoomEvent fallo: ${e::class.simpleName}" }
+            Result.failure(e)
+        }
+    }
+
+    /** El evento si ya está en el almacén local de Trixnity (descifrado si hace falta); null si no está o no se lee. */
+    private suspend fun storedEventLookup(client: MatrixClient, roomId: String, eventId: String): MatrixEventLookup? {
+        val timelineEvent = withTimeoutOrNull(EVENT_DECRYPT_TIMEOUT) {
+            client.room.getTimelineEvent(RoomId(roomId), EventId(eventId)) {
+                fetchTimeout = Duration.ZERO
+                decryptionTimeout = EVENT_DECRYPT_TIMEOUT
+            }.first { it == null || it.content != null }
+        } ?: return null
+        return when (val content = timelineEvent.content?.getOrNull()) {
+            is RedactedEventContent -> MatrixEventLookup.Redacted
+            is RoomMessageEventContent ->
+                if (content.relatesTo is RelatesTo.Replace) null
+                else MatrixEventLookup.Found(messageFromRoomEvent(timelineEvent.event, content))
+            else -> null
+        }
+    }
+
+    /** Tramo alrededor de [eventId] (`/context`), paginable en ambos sentidos con [fetchRoomMessages]. */
+    suspend fun fetchEventContext(roomId: String, eventId: String, limit: Int = 30): Result<MatrixTimelineWindow> {
+        val client = matrixClient ?: return Result.failure(IllegalStateException("Not logged in"))
+        return try {
+            val response = client.api.room.getEventContext(
+                roomId = RoomId(roomId),
+                eventId = EventId(eventId),
+                limit = limit.toLong(),
+            ).getOrThrow()
+            // events_before llega en orden cronológico inverso.
+            val events = response.eventsBefore.orEmpty().reversed() + response.event + response.eventsAfter.orEmpty()
+            Result.success(MatrixTimelineWindow(windowMessages(client, events), response.start, response.end))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.w(TAG) { "fetchEventContext fallo: ${e::class.simpleName}" }
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Página de `/messages` desde [from]. Hacia atrás solo rellena [MatrixTimelineWindow.backwardToken];
+     * hacia delante, [MatrixTimelineWindow.forwardToken] (null al alcanzar el final de la sala).
+     */
+    suspend fun fetchRoomMessages(
+        roomId: String,
+        from: String,
+        backwards: Boolean,
+        limit: Int = 30,
+    ): Result<MatrixTimelineWindow> {
+        val client = matrixClient ?: return Result.failure(IllegalStateException("Not logged in"))
+        return try {
+            val response = client.api.room.getEvents(
+                roomId = RoomId(roomId),
+                from = from,
+                dir = if (backwards) GetEvents.Direction.BACKWARDS else GetEvents.Direction.FORWARDS,
+                limit = limit.toLong(),
+            ).getOrThrow()
+            val chunk = response.chunk.orEmpty()
+            val next = response.end?.takeIf { chunk.isNotEmpty() }
+            val window = if (backwards) {
+                MatrixTimelineWindow(windowMessages(client, chunk.reversed()), backwardToken = next, forwardToken = null)
+            } else {
+                MatrixTimelineWindow(windowMessages(client, chunk), backwardToken = null, forwardToken = next)
+            }
+            Result.success(window)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.w(TAG) { "fetchRoomMessages fallo: ${e::class.simpleName}" }
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Búsqueda de servidor (`POST /search`, categoría `room_events`) en [roomIds] (vacío = sin filtro de
+     * salas). [nextBatch] continúa una búsqueda anterior con los mismos parámetros.
+     */
+    suspend fun searchMessages(
+        query: String,
+        roomIds: List<String>,
+        orderByRecent: Boolean,
+        nextBatch: String? = null,
+        senderIds: List<String> = emptyList(),
+        containsUrl: Boolean? = null,
+    ): Result<MatrixSearchPage> {
+        val client = matrixClient ?: return Result.failure(IllegalStateException("Not logged in"))
+        return try {
+            val criteria = Search.Request.Categories.RoomEventsCriteria(
+                filter = Filters.RoomFilter.RoomEventFilter(
+                    rooms = roomIds.toSet().takeIf { it.isNotEmpty() },
+                    types = setOf("m.room.message"),
+                    senders = senderIds.toSet().takeIf { it.isNotEmpty() },
+                    containsUrl = containsUrl,
+                ),
+                orderBy = if (orderByRecent) {
+                    Search.Request.Categories.RoomEventsCriteria.Ordering.RECENT
+                } else {
+                    Search.Request.Categories.RoomEventsCriteria.Ordering.RANK
+                },
+                searchTerm = query.trim(),
+            )
+            val response = client.api.server.search(
+                request = Search.Request(Search.Request.Categories(roomEvents = criteria)),
+                nextBatch = nextBatch,
+            ).getOrThrow()
+            val result = response.searchCategories.roomEvents
+            val items = result?.results.orEmpty().filter { it.result != null }
+            val contents = readableContents(client, items.mapNotNull { it.result })
+            val hits = items.zip(contents).mapNotNull { (item, readable) ->
+                val event = item.result ?: return@mapNotNull null
+                val content = readable as? RoomMessageEventContent ?: return@mapNotNull null
+                MatrixSearchHit(messageFromRoomEvent(event, content).copy(content = content.body), item.rank)
+            }
+            Result.success(
+                MatrixSearchPage(
+                    hits = hits,
+                    count = result?.count,
+                    highlights = result?.highlights.orEmpty(),
+                    nextBatch = result?.nextBatch,
+                ),
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.w(TAG) { "searchMessages fallo: ${e::class.simpleName}" }
+            Result.failure(e)
+        }
+    }
+
+    /** Límite de subida del servidor (`m.upload.size`), o null si aún no se conoce. */
+    fun mediaUploadLimit(): Long? = matrixClient?.serverData?.value?.mediaConfig?.maxUploadSize
+
+    /**
+     * Sube [bytes] y devuelve su `mxc://`. Cancelar la corrutina cancela la subida. [onProgress] recibe
+     * bytes enviados y total (si se conoce).
+     */
+    suspend fun uploadMedia(
+        bytes: ByteArray,
+        mimeType: String,
+        onProgress: ((transferred: Long, total: Long?) -> Unit)? = null,
+    ): Result<String> {
+        val client = matrixClient ?: return Result.failure(IllegalStateException("Not logged in"))
+        return try {
+            val contentType = try {
+                ContentType.parse(mimeType)
+            } catch (_: Throwable) {
+                ContentType.Application.OctetStream
+            }
+            val cacheUri = client.media.prepareUploadMedia(bytes.toByteArrayFlow(), contentType)
+            val progress = MutableStateFlow<FileTransferProgress?>(null)
+            coroutineScope {
+                val watcher = onProgress?.let { report ->
+                    launch { progress.collect { value -> if (value != null) report(value.transferred, value.total) } }
+                }
+                try {
+                    Result.success(client.media.uploadMedia(cacheUri, progress).getOrThrow())
+                } finally {
+                    watcher?.cancel()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.w(TAG) { "uploadMedia fallo: ${e::class.simpleName}" }
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Envía un `m.room.message` con el contenido JSON tal cual ([contentJson] debe traer `msgtype` y
+     * `body`). Devuelve el eventId cuando el servidor lo confirma.
+     */
+    suspend fun sendRawMessage(roomId: String, contentJson: String): Result<String?> {
+        val client = matrixClient ?: return Result.failure(IllegalStateException("Not logged in"))
+        return try {
+            val raw = json.parseToJsonElement(contentJson) as? JsonObject
+                ?: throw IllegalArgumentException("content must be a JSON object")
+            val type = raw.stringField("msgtype") ?: throw IllegalArgumentException("msgtype is required")
+            val body = raw.stringField("body") ?: throw IllegalArgumentException("body is required")
+            ensureJoinedBeforeSend(roomId)
+            val rid = RoomId(roomId)
+            val transactionId = client.room.sendMessage(rid) {
+                content(
+                    RoomMessageEventContent.Unknown(
+                        type = type,
+                        body = body,
+                        raw = raw,
+                        format = raw.stringField("format"),
+                        formattedBody = raw.stringField("formatted_body"),
+                    ),
+                )
+            }
+            val outcome = withTimeoutOrNull(60_000) {
+                client.room.getOutbox(rid, transactionId)
+                    .first { it == null || it.eventId != null || it.sendError != null }
+            }
+            when {
+                outcome?.eventId != null -> Result.success(outcome.eventId?.full)
+                outcome?.sendError != null || outcome == null && !isOutboxGone(client, rid, transactionId) -> {
+                    runCatching { client.room.cancelSendMessage(rid, transactionId) }
+                    Result.failure(IllegalStateException("Matrix send failed"))
+                }
+                else -> Result.success(null)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.w(TAG) { "sendRawMessage fallo: ${e::class.simpleName}" }
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun isOutboxGone(client: MatrixClient, roomId: RoomId, transactionId: String): Boolean =
+        client.room.getOutbox(roomId, transactionId).first() == null
+
+    private fun messageFromRoomEvent(event: ClientEvent.RoomEvent<*>, content: RoomMessageEventContent): MatrixMessage =
+        messageFromFields(
+            roomId = event.roomId.full,
+            eventId = event.id.full,
+            senderId = event.sender.full,
+            timestamp = event.originTimestamp,
+            fields = roomMessageFields(content),
+        )
+
+    /**
+     * Contenido de un evento leído directamente de la API. Los cifrados pasan por los servicios de
+     * Trixnity con tope de tiempo, porque Megolm puede esperar sin fin una clave que no llega; null si
+     * no se pudo descifrar.
+     */
+    private suspend fun readableContent(client: MatrixClient, event: ClientEvent.RoomEvent<*>): RoomEventContent? {
+        val content = event.content
+        if (content !is EncryptedMessageEventContent) return content
+        val messageEvent = event as? ClientEvent.RoomEvent.MessageEvent<*> ?: return null
+        val decrypted = withTimeoutOrNull(EVENT_DECRYPT_TIMEOUT) {
+            client.roomEventEncryptionServices.decrypt(messageEvent)
+        }?.getOrNull() ?: return null
+        val cleartextRelation = content.relatesTo
+        return if (decrypted.relatesTo == null && cleartextRelation != null) decrypted.copyWith(cleartextRelation) else decrypted
+    }
+
+    private suspend fun readableContents(
+        client: MatrixClient,
+        events: List<ClientEvent.RoomEvent<*>>,
+    ): List<RoomEventContent?> = coroutineScope {
+        events.map { event -> async { readableContent(client, event) } }.awaitAll()
+    }
+
+    /** Mensajes de un tramo cronológico: aplica las ediciones del propio tramo y omite lo borrado. */
+    private suspend fun windowMessages(client: MatrixClient, events: List<ClientEvent.RoomEvent<*>>): List<MatrixMessage> {
+        val byId = LinkedHashMap<String, MatrixMessage>()
+        val contents = readableContents(client, events)
+        events.forEachIndexed { index, event ->
+            val content = contents[index] as? RoomMessageEventContent ?: return@forEachIndexed
+            val relation = content.relatesTo
+            if (relation is RelatesTo.Replace) {
+                val target = byId[relation.eventId.full] ?: return@forEachIndexed
+                val newContent = relation.newContent as? RoomMessageEventContent
+                byId[target.id] = target.copy(
+                    content = newContent?.body ?: content.body.removePrefix("* "),
+                    isEdited = true,
+                    formattedBody = newContent?.formattedBody ?: content.formattedBody ?: target.formattedBody,
+                )
+                return@forEachIndexed
+            }
+            byId[event.id.full] = messageFromRoomEvent(event, content)
+        }
+        return byId.values.toList()
     }
 
     /**

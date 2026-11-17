@@ -3,9 +3,6 @@ package com.eddyslarez.kmpsiprtc.services.audio
 import kotlinx.cinterop.*
 import kotlinx.coroutines.*
 import platform.AVFAudio.AVAudioPlayer
-import platform.AVFAudio.AVAudioSession
-import platform.AVFAudio.AVAudioSessionCategoryPlayback
-import platform.AVFAudio.setActive
 import platform.AudioToolbox.*
 import platform.Foundation.*
 import kotlin.concurrent.Volatile
@@ -13,6 +10,8 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 actual fun createAudioManager(): AudioManager = IosAudioManagerImpl()
+
+private const val OUTGOING_TONE_AUDIO_WAIT_MS = 3_000L
 
 @OptIn(ExperimentalForeignApi::class)
 class IosAudioManagerImpl : AudioManager {
@@ -40,6 +39,7 @@ class IosAudioManagerImpl : AudioManager {
     /** Aviso breve para una entrante por socket; los pushes usan el aviso de CallKit. */
     override fun playCallWaitingTone() {
         stopCallWaitingTone()
+        if (IosCallAudioSession.isSystemManaged) return
         callWaitingJob = audioScope.launch {
             var player: AVAudioPlayer? = null
             try {
@@ -109,26 +109,15 @@ class IosAudioManagerImpl : AudioManager {
         return wave
     }
 
+    /**
+     * Sin tocar la sesión de audio: crearse en el arranque (también en frío por una push, con
+     * CallKit sonando) no debe cortar la música del usuario ni adelantarse a CallKit. La sesión
+     * se prepara al reproducir, a través de [IosCallAudioSession].
+     */
     init {
         val resourceUtils = createResourceUtils()
         incomingRingtonePath = resourceUtils.getDefaultIncomingRingtonePath()
         outgoingRingtonePath = resourceUtils.getDefaultOutgoingRingtonePath()
-
-        // Configurar sesión de audio
-        configureAudioSession()
-    }
-
-    private fun configureAudioSession() {
-        val audioSession = AVAudioSession.sharedInstance()
-        try {
-            audioSession.setCategory(
-                AVAudioSessionCategoryPlayback,
-                null
-            )
-            audioSession.setActive(true, null)
-        } catch (e: Exception) {
-            println("Error configuring audio session: ${e.message}")
-        }
     }
 
     override fun setVibrationPattern(patternName: String) {
@@ -156,12 +145,18 @@ class IosAudioManagerImpl : AudioManager {
 
         stopOutgoingRingtone()
 
+        if (IosCallAudioSession.isSystemManaged) {
+            println("Incoming ringtone skipped: CallKit rings")
+            return
+        }
+
         val path = incomingRingtonePath
         if (path == null) {
             println("No incoming ringtone path set")
             return
         }
 
+        IosCallAudioSession.prepareForRingtone()
         isIncomingRingtonePlaying = true
         shouldStopIncoming = false
 
@@ -283,7 +278,7 @@ class IosAudioManagerImpl : AudioManager {
 
     private fun createAudioPlayer(path: String): AVAudioPlayer? {
         return try {
-            val url = NSURL.fileURLWithPath(path)
+            val url = NSURL.fileURLWithPath(resolveContainerPath(path))
             val player = AVAudioPlayer(url, null)
             player.numberOfLoops = 0
             player.prepareToPlay()
@@ -292,6 +287,19 @@ class IosAudioManagerImpl : AudioManager {
             println("Error creating audio player: ${e.message}")
             null
         }
+    }
+
+    /**
+     * Las rutas de tonos elegidos se guardan absolutas y la carpeta del contenedor cambia al
+     * actualizar la app: si ya no existe, se busca el mismo nombre en Documents.
+     */
+    private fun resolveContainerPath(path: String): String {
+        val plain = path.removePrefix("file://")
+        if (NSFileManager.defaultManager.fileExistsAtPath(plain)) return plain
+        val documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, true)
+            .firstOrNull() as? String ?: return plain
+        val moved = "$documents/${plain.substringAfterLast('/')}"
+        return if (NSFileManager.defaultManager.fileExistsAtPath(moved)) moved else plain
     }
 
      override fun playOutgoingRingtone() {
@@ -310,6 +318,7 @@ class IosAudioManagerImpl : AudioManager {
 
         outgoingRingtoneJob = audioScope.launch {
             try {
+                IosCallAudioSession.awaitCallAudio(OUTGOING_TONE_AUDIO_WAIT_MS)
                 while (!shouldStopOutgoing && isOutgoingRingtonePlaying) {
                     val player = createAudioPlayer(path)
                     if (player == null) break

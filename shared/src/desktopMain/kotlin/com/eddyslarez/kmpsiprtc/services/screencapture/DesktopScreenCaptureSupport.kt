@@ -1,5 +1,6 @@
 package com.eddyslarez.kmpsiprtc.services.screencapture
 
+import com.eddyslarez.kmpsiprtc.platform.log
 import java.io.File
 
 /**
@@ -29,6 +30,8 @@ object DesktopScreenCaptureSupport {
         !System.getenv("WAYLAND_DISPLAY").isNullOrBlank() ||
             System.getenv("XDG_SESSION_TYPE").equals("wayland", ignoreCase = true)
 
+    // Igual que la versión original: ampliar la detección hacía elegir el portal en equipos X11 donde
+    // el capturador nativo sí funciona y el portal no llega a arrancar.
     fun isPortalAvailable(): Boolean {
         if (!isLinux()) return false
         val runtimeDir = System.getenv("XDG_RUNTIME_DIR") ?: return false
@@ -39,10 +42,19 @@ object DesktopScreenCaptureSupport {
         return hasBus && hasPipeWire
     }
 
-    fun isGStreamerAvailable(): Boolean = runCatching {
-        Class.forName("org.freedesktop.gstreamer.Gst")
-        true
-    }.getOrDefault(false)
+    fun isGStreamerAvailable(): Boolean = gstreamerAvailable
+
+    // Inicializa la clase a propósito, como la versión original: si las librerías nativas de
+    // GStreamer no cargan, el portal no puede funcionar y en X11 se usa el capturador nativo.
+    private val gstreamerAvailable: Boolean by lazy {
+        try {
+            Class.forName("org.freedesktop.gstreamer.Gst")
+            true
+        } catch (t: Throwable) {
+            log.w(tag = "DesktopScreenCapture") { "GStreamer no disponible: ${t::class.simpleName}: ${t.message}" }
+            false
+        }
+    }
 
     fun backend(): Backend {
         val forced = System.getProperty("mcn.screenshare.backend")?.lowercase()

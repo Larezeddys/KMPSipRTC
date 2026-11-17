@@ -20,7 +20,10 @@ import com.eddyslarez.kmpsiprtc.data.models.SipConfig
 import com.eddyslarez.kmpsiprtc.data.models.WebRtcConnectionState
 import com.eddyslarez.kmpsiprtc.platform.AppLifecycleEvent
 import com.eddyslarez.kmpsiprtc.platform.AppLifecycleListener
+import com.eddyslarez.kmpsiprtc.platform.KmpSipRtcThreading
 import com.eddyslarez.kmpsiprtc.platform.PlatformRegistration
+import com.eddyslarez.kmpsiprtc.platform.platformReleasesWebRtcOnDispose
+import com.eddyslarez.kmpsiprtc.platform.platformSharesNetworkManager
 import com.eddyslarez.kmpsiprtc.platform.log
 import com.eddyslarez.kmpsiprtc.services.calls.CallStateManager
 import com.eddyslarez.kmpsiprtc.services.calls.MultiCallManager
@@ -43,6 +46,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -57,7 +61,7 @@ class SipCoreManager private constructor(
     private val config: SipConfig,
 ) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private val mainScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private val mainScope = CoroutineScope(KmpSipRtcThreading.dispatcher + SupervisorJob())
 
     lateinit var sharedWebSocketManager: SharedWebSocketManager
      var databaseManager: DatabaseManager? = null
@@ -239,7 +243,8 @@ class SipCoreManager private constructor(
         try {
             registrationGuardian = RegistrationGuardianManager(
                 sipCoreManager = this,
-                databaseManager = getDatabaseManager()!!
+                databaseManager = getDatabaseManager()!!,
+                sharedNetworkManager = networkManager.takeIf { platformSharesNetworkManager() }
             )
             registrationGuardian.initialize()
             log.d(tag = TAG) { "RegistrationGuardian initialized successfully" }
@@ -345,6 +350,14 @@ class SipCoreManager private constructor(
         return webRtcManager.selectAudioOutputDeviceByName(deviceName)
     }
 
+    fun selectAudioInputDeviceById(deviceId: String): Boolean {
+        return webRtcManager.selectAudioInputDeviceById(deviceId)
+    }
+
+    fun selectAudioOutputDeviceById(deviceId: String): Boolean {
+        return webRtcManager.selectAudioOutputDeviceById(deviceId)
+    }
+
     // ==================== STREAMING DE AUDIO EN TIEMPO REAL ====================
 
     /**
@@ -424,6 +437,8 @@ class SipCoreManager private constructor(
     private suspend fun initializeReconnectionManager() {
         try {
             // IMPORTANTE: Pasar referencia de SipCoreManager al constructor
+            // Monitor propio sin inicializar, como la original y Android/iOS: tras caída de red o
+            // suspensión re-registra SharedWebSocketManager; con el del núcleo había dos cadenas de REGISTER.
             reconnectionManager = SipReconnectionManager(
                 messageHandler = messageHandler,
                 sipCoreManager = this // Esto permite acceso a activeAccounts
@@ -934,6 +949,8 @@ class SipCoreManager private constructor(
 
                     WebRtcConnectionState.CONNECTED -> callManager?.handleWebRtcConnected()
                     WebRtcConnectionState.CLOSED -> callManager?.handleWebRtcClosed()
+                    WebRtcConnectionState.DISCONNECTED -> callManager?.handleWebRtcMediaLost(failed = false)
+                    WebRtcConnectionState.FAILED -> callManager?.handleWebRtcMediaLost(failed = true)
                     else -> {}
                 }
             }
@@ -1430,7 +1447,10 @@ class SipCoreManager private constructor(
         return (reconnectionStatus + additionalStatus) as Map<String, Any>
     }
 
-    fun isNetworkAvailable() = reconnectionManager.isNetworkAvailable()
+    // En escritorio el monitor del gestor de reconexión no se inicializa y siempre diría que no hay red.
+    fun isNetworkAvailable() =
+        if (platformSharesNetworkManager()) networkManager.isNetworkAvailable()
+        else reconnectionManager.isNetworkAvailable()
 
     // === MÉTODOS DE WEBSOCKET ===
 
@@ -2344,6 +2364,9 @@ fun handleRegistrationSuccess(accountInfo: AccountInfo) {
             { registrationGuardian.dispose(); Unit },
             { sharedWebSocketManager.dispose(); Unit },
             { audioManager.dispose(); Unit },
+            // audioManager.dispose() solo cierra la conexión; en escritorio la factoría y el ADM
+            // (hilos nativos) quedaban vivos tras cada cierre de sesión.
+            { if (platformReleasesWebRtcOnDispose()) withContext(Dispatchers.IO) { webRtcManager.dispose() }; Unit },
             { reconnectionManager.dispose(); Unit },
             { networkManager.dispose(); Unit },
             { callHistoryManager.dispose(); Unit },

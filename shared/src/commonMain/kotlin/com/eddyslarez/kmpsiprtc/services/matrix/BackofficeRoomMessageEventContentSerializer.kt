@@ -21,7 +21,10 @@ import net.folivo.trixnity.core.serialization.events.MessageEventContentSerializ
 import org.koin.core.module.Module
 import org.koin.dsl.module
 
-/** Keeps BackOffice extensions attached to otherwise standard Matrix text events. */
+/**
+ * Keeps BackOffice extensions attached to otherwise standard Matrix message events: Trixnity's typed
+ * contents (text, image, file…) drop unknown keys, so any event carrying `com.backoffice.*` stays raw.
+ */
 internal object BackofficeRoomMessageEventContentSerializer : KSerializer<RoomMessageEventContent> {
     override val descriptor: SerialDescriptor = RoomMessageEventContentSerializer.descriptor
 
@@ -33,8 +36,7 @@ internal object BackofficeRoomMessageEventContentSerializer : KSerializer<RoomMe
             ?: throw SerializationException("Room message content must be a JSON object")
         val messageType = raw["msgtype"]?.jsonPrimitive?.contentOrNull
             ?: throw SerializationException("msgtype must not be null")
-        val hasBackofficeFields = raw.keys.any { it.startsWith("com.backoffice.") }
-        if (!hasBackofficeFields || messageType !in setOf("m.text", "m.notice", "m.emote")) {
+        if (!hasBackofficeFields(raw)) {
             return jsonDecoder.json.decodeFromJsonElement(RoomMessageEventContentSerializer, element)
         }
 
@@ -64,6 +66,8 @@ internal object BackofficeRoomMessageEventContentSerializer : KSerializer<RoomMe
             ?: throw SerializationException("BackOffice room messages require JSON"), value)
     }
 }
+
+internal fun hasBackofficeFields(raw: JsonObject): Boolean = raw.keys.any { it.startsWith("com.backoffice.") }
 
 internal fun createBackofficeEventContentSerializerMappingsModule(): Module = module {
     single<EventContentSerializerMappings> {

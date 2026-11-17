@@ -26,6 +26,16 @@ data class MatrixRoom(
      * desde los state events `m.space.child`. Vacío para salas normales.
      */
     val childRoomIds: List<String> = emptyList(),
+    /**
+     * `unread_notifications.highlight_count` del servidor; [unreadCount] es su `notification_count`.
+     * 0 mientras ninguna sincronización haya traído la sala.
+     */
+    val highlightCount: Int = 0,
+    /**
+     * `m.joined_member_count` + `m.invited_member_count` del resumen del sync: no espera a la lista
+     * de miembros, que con lazy loading llega tarde. 0 mientras el servidor no lo haya enviado.
+     */
+    val memberCount: Int = 0,
 )
 
 /**
@@ -85,6 +95,8 @@ data class ReactionInfo(
     val count: Int,
     val reactedByMe: Boolean,
     val reactionEventIds: List<String> = emptyList(),
+    /** userIds de quienes reaccionaron, en el mismo orden que [reactionEventIds]. */
+    val senders: List<String> = emptyList(),
 )
 
 data class MatrixMessage(
@@ -145,6 +157,55 @@ data class MatrixMessage(
     val reactionRequiredDue: String? = null,
     /** true si el mensaje fue enviado como solicitud de guardia. */
     val isDutyMessage: Boolean = false,
+    /**
+     * Contenido JSON original del evento cuando lleva claves `com.backoffice.*` o un msgtype
+     * `com.backoffice.*` (adjuntos agrupados, reenvío, transcripción). null en el resto.
+     */
+    val backofficeContent: String? = null,
+    /** `info.mimetype` de la media. */
+    val mimeType: String? = null,
+    /** `info.size` de la media, en bytes. */
+    val fileSize: Long? = null,
+    val mediaWidth: Int? = null,
+    val mediaHeight: Int? = null,
+    /** Pie de un adjunto: `body` cuando hay `filename` y difiere de él. */
+    val caption: String? = null,
+    val captionFormattedBody: String? = null,
+    /** Media en `file` (cifrada): se lee por el evento. Con `url` en claro vale [mxcUrl], aunque la sala esté cifrada. */
+    val isMediaEncrypted: Boolean = false,
+)
+
+/**
+ * Tramo de timeline leído del servidor (`/context`, `/messages`), en orden cronológico.
+ * [backwardToken]/[forwardToken] continúan la paginación; null = no hay más en ese sentido.
+ */
+data class MatrixTimelineWindow(
+    val messages: List<MatrixMessage>,
+    val backwardToken: String?,
+    val forwardToken: String?,
+)
+
+/** Un evento leído del servidor fuera del timeline local. */
+sealed class MatrixEventLookup {
+    data class Found(val message: MatrixMessage) : MatrixEventLookup()
+    /** El evento existe pero fue redactado (borrado). */
+    data object Redacted : MatrixEventLookup()
+    /** El evento existe pero no es un mensaje que se pueda mostrar. */
+    data object NotAMessage : MatrixEventLookup()
+}
+
+/** Una coincidencia de `POST /search` (room_events). */
+data class MatrixSearchHit(
+    val message: MatrixMessage,
+    val rank: Double? = null,
+)
+
+/** Página de resultados de búsqueda en el servidor; [nextBatch] null = no hay más. */
+data class MatrixSearchPage(
+    val hits: List<MatrixSearchHit>,
+    val count: Long?,
+    val highlights: Set<String>,
+    val nextBatch: String?,
 )
 
 enum class MessageType {

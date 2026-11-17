@@ -1,5 +1,7 @@
 package com.eddyslarez.kmpsiprtc.services.recording
 
+import com.eddyslarez.kmpsiprtc.services.audio.IosCallAudioSession
+
 import com.eddyslarez.kmpsiprtc.data.models.RecordingResult
 import com.eddyslarez.kmpsiprtc.platform.log
 import com.eddyslarez.kmpsiprtc.services.audio.AudioStreamListener
@@ -122,12 +124,8 @@ class IosCallRecorder : CallRecorder {
         recordingJob = recordingScope.launch {
             try {
                 // Configurar sesión de audio
-                val audioSession = AVAudioSession.sharedInstance()
-                audioSession.setCategory(
-                    AVAudioSessionCategoryPlayAndRecord,
-                    error = null
-                )
-                audioSession.setActive(true, error = null)
+                // Sin quitar Bluetooth ni el modo voz de la llamada en curso.
+                IosCallAudioSession.prepareForCall()
 
                 // Crear y configurar AVAudioEngine
                 audioEngine = AVAudioEngine()

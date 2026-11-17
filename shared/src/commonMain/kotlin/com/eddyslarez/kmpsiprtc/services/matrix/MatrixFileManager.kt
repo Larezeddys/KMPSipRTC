@@ -1,9 +1,18 @@
 package com.eddyslarez.kmpsiprtc.services.matrix
 
 import com.eddyslarez.kmpsiprtc.platform.log
+import io.ktor.client.call.body
+import io.ktor.client.request.get
 import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import net.folivo.trixnity.client.*
 import net.folivo.trixnity.utils.toByteArrayFlow
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Gestiona la subida y descarga de media de Matrix usando el MediaService de
@@ -25,18 +34,57 @@ class MatrixFileManager(
     /**
      * Descarga los bytes de una media `mxc://`. Devuelve null si no hay sesión
      * o la descarga falla. [maxSize] limita el tamaño (null = sin límite).
+     *
+     * El MediaService de Trixnity espera a conocer las versiones del servidor antes de elegir
+     * endpoint y no tiene tope de tiempo: si eso no llega o falla, se descarga como la web, por
+     * `/_matrix/client/v1/media/download` con el token de la sesión.
      */
     suspend fun getMediaBytes(mxcUri: String, maxSize: Long? = null): ByteArray? {
         val client = clientProvider() ?: run {
             log.w(TAG) { "getMediaBytes: no Matrix client (not logged in) for $mxcUri" }
             return null
         }
+        if (client.serverData.value != null) {
+            val viaStore = try {
+                withTimeoutOrNull(STORE_DOWNLOAD_TIMEOUT) {
+                    client.media.getMedia(mxcUri).getOrThrow().toByteArray(maxSize = maxSize)
+                }
+            } catch (e: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                log.w(TAG) { "getMediaBytes cancelado por Trixnity para $mxcUri" }
+                null
+            } catch (e: Exception) {
+                log.w(TAG) { "getMediaBytes FAILED for $mxcUri: ${e.message}" }
+                null
+            }
+            if (viaStore != null) {
+                log.d(TAG) { "getMediaBytes OK $mxcUri -> ${viaStore.size} bytes" }
+                return viaStore
+            }
+        }
+        return downloadAuthenticated(client, mxcUri, maxSize)
+    }
+
+    private suspend fun downloadAuthenticated(client: MatrixClient, mxcUri: String, maxSize: Long?): ByteArray? {
+        val path = authenticatedMediaPath(mxcUri) ?: return null
         return try {
-            val bytes = client.media.getMedia(mxcUri).getOrThrow().toByteArray(maxSize = maxSize)
-            log.d(TAG) { "getMediaBytes OK $mxcUri -> ${bytes?.size ?: 0} bytes" }
-            bytes
+            withTimeoutOrNull(DIRECT_DOWNLOAD_TIMEOUT) {
+                val response = client.api.baseClient.baseClient.get(
+                    "${client.baseUrl.toString().trimEnd('/')}$path?allow_redirect=true",
+                )
+                if (response.status != HttpStatusCode.OK) {
+                    log.w(TAG) { "descarga autenticada de $mxcUri: HTTP ${response.status.value}" }
+                    return@withTimeoutOrNull null
+                }
+                response.body<ByteArray>().takeIf { maxSize == null || it.size <= maxSize }
+            }.also { bytes ->
+                if (bytes != null) log.d(TAG) { "descarga autenticada OK $mxcUri -> ${bytes.size} bytes" }
+            }
+        } catch (e: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            null
         } catch (e: Exception) {
-            log.w(TAG) { "getMediaBytes FAILED for $mxcUri: ${e.message}" }
+            log.w(TAG) { "descarga autenticada FAILED for $mxcUri: ${e.message}" }
             null
         }
     }
@@ -75,4 +123,19 @@ class MatrixFileManager(
             Result.failure(e)
         }
     }
+
+    private companion object {
+        val STORE_DOWNLOAD_TIMEOUT = 30.seconds
+        val DIRECT_DOWNLOAD_TIMEOUT = 5.minutes
+    }
+}
+
+/** `mxc://servidor/id` → `/_matrix/client/v1/media/download/servidor/id`; null si no es un mxc válido. */
+internal fun authenticatedMediaPath(mxcUri: String): String? {
+    if (!mxcUri.startsWith("mxc://")) return null
+    val rest = mxcUri.removePrefix("mxc://")
+    val serverName = rest.substringBefore('/', missingDelimiterValue = "")
+    val mediaId = rest.substringAfter('/', missingDelimiterValue = "").substringBefore('?').substringBefore('#')
+    if (serverName.isBlank() || mediaId.isBlank() || '/' in mediaId) return null
+    return "/_matrix/client/v1/media/download/$serverName/$mediaId"
 }
