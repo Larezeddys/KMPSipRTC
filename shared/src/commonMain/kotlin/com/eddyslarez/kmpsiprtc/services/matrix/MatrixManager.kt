@@ -2874,7 +2874,7 @@ class MatrixManager(
                         return@withPermit
                     }
                     val wanted = unread.coerceIn(1, PREVIEW_MAX_EVENTS)
-                    var current = last
+                    var current: TimelineEvent = last
                     var found = if (applyTimelineEvent(last)) 1 else 0
                     var hops = 0
                     while (found < wanted && hops < PREVIEW_MAX_EVENTS) {
