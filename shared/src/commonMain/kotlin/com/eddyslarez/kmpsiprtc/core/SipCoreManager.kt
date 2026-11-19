@@ -22,6 +22,7 @@ import com.eddyslarez.kmpsiprtc.platform.AppLifecycleEvent
 import com.eddyslarez.kmpsiprtc.platform.AppLifecycleListener
 import com.eddyslarez.kmpsiprtc.platform.KmpSipRtcThreading
 import com.eddyslarez.kmpsiprtc.platform.PlatformRegistration
+import com.eddyslarez.kmpsiprtc.platform.platformCreatesCallMediaAtStartup
 import com.eddyslarez.kmpsiprtc.platform.platformReleasesWebRtcOnDispose
 import com.eddyslarez.kmpsiprtc.platform.platformSharesNetworkManager
 import com.eddyslarez.kmpsiprtc.platform.log
@@ -94,6 +95,10 @@ class SipCoreManager private constructor(
 
     // Mapa thread-safe de cuentas activas
     val activeAccounts = HashMap<String, AccountInfo>()
+    internal val requestedAccounts = RequestedAccounts(enforced = config.onlyRequestedAccounts)
+    internal val createsCallMediaAtStartup: Boolean
+        get() = platformCreatesCallMediaAtStartup() || !config.callMediaOnDemand
+    internal val registerPacingEnabled: Boolean get() = config.registerPacingEnabled
     var callStartTimeMillis: Long = 0
     var currentAccountInfo: AccountInfo? = null
     var isAppInBackground = false
@@ -425,7 +430,8 @@ class SipCoreManager private constructor(
             val systemAudioManager = createAudioManager()
             audioManager = SipAudioManager(
                 audioManager = systemAudioManager,
-                webRtcManager = webRtcManager
+                webRtcManager = webRtcManager,
+                createsCallMediaAtStartup = createsCallMediaAtStartup,
             )
             audioManager.initialize()
             log.d(tag = TAG) { "SipAudioManager initialized successfully" }
@@ -553,7 +559,7 @@ class SipCoreManager private constructor(
                 val dbManager = getDatabaseManager() ?: return
 
                 // Obtener cuentas registradas de BD
-                val dbAccounts = dbManager.getRegisteredSipAccounts().first()
+                val dbAccounts = requestedAccounts.recoverable(dbManager.getRegisteredSipAccounts().first())
 
                 log.d(tag = TAG) { "Syncing accounts - Memory: ${activeAccounts.size}, DB: ${dbAccounts.size}" }
 
@@ -614,7 +620,7 @@ class SipCoreManager private constructor(
             log.d(tag = TAG) { "[SEARCH] Recovering accounts from database..." }
 
             val dbManager = getDatabaseManager() ?: return emptyList()
-            val dbAccounts = dbManager.getRegisteredSipAccounts().first()
+            val dbAccounts = requestedAccounts.recoverable(dbManager.getRegisteredSipAccounts().first())
 
             val recoveredAccounts = dbAccounts.mapNotNull { dbAccount ->
                 try {
@@ -1080,6 +1086,7 @@ class SipCoreManager private constructor(
     }
 
     // === MÉTODOS PÚBLICOS DELEGADOS A MANAGERS ===
+    @OptIn(ExperimentalTime::class)
     fun register(
         username: String,
         password: String,
@@ -1094,6 +1101,8 @@ class SipCoreManager private constructor(
 
         try {
             log.d(tag = TAG) { "Starting register for $accountKey" }
+            requestedAccounts.request(accountKey)
+            messageHandler.registerPacer.grant(accountKey, kotlin.time.Clock.System.now().toEpochMilliseconds())
 
             val accountInfo = AccountInfo(
                 username = username,
@@ -1294,6 +1303,7 @@ class SipCoreManager private constructor(
 
     suspend fun unregister(username: String, domain: String) {
         val accountKey = "$username@$domain"
+        requestedAccounts.withdraw(accountKey)
         val accountInfo = activeAccounts[accountKey] ?: return
 
         try {
@@ -1841,7 +1851,7 @@ fun handleRegistrationSuccess(accountInfo: AccountInfo) {
                 }
             }
 
-            dbAccounts.forEach { dbAccount ->
+            requestedAccounts.recoverable(dbAccounts).forEach { dbAccount ->
                 val accountKey = "${dbAccount.username}@${dbAccount.domain}"
                 if (!activeAccounts.containsKey(accountKey)) {
                     issues.add("Account $accountKey exists in DB but not in memory")
@@ -2001,7 +2011,8 @@ fun handleRegistrationSuccess(accountInfo: AccountInfo) {
 
     fun isSipCoreManagerHealthy(): Boolean {
         return try {
-            audioManager.isWebRtcInitialized() && activeAccounts.isNotEmpty()
+            (audioManager.isWebRtcInitialized() || !createsCallMediaAtStartup) &&
+                activeAccounts.isNotEmpty()
         } catch (e: Exception) {
             false
         }
@@ -2299,6 +2310,7 @@ fun handleRegistrationSuccess(accountInfo: AccountInfo) {
     suspend fun unregisterAllAccounts() {
         log.d(tag = TAG) { "Starting complete unregister and shutdown" }
         isShuttingDown = true
+        requestedAccounts.withdrawAll()
 
         try {
             accountSyncJob?.cancel()

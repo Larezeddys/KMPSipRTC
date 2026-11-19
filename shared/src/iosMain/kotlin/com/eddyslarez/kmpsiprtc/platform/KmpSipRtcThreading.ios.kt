@@ -8,3 +8,5 @@ internal actual fun platformDefaultSipDispatcher(): CoroutineDispatcher = Dispat
 internal actual fun platformSharesNetworkManager(): Boolean = false
 
 internal actual fun platformReleasesWebRtcOnDispose(): Boolean = false
+
+internal actual fun platformCreatesCallMediaAtStartup(): Boolean = true

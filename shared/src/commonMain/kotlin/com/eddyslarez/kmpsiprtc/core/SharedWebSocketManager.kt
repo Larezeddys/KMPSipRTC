@@ -180,6 +180,7 @@ class SharedWebSocketManager(
             }
             // Generacion nueva: a partir de aqui los callbacks del socket anterior se ignoran.
             val generation = ++socketGeneration
+            messageHandler.registerPacer.onTransportReset()
             // Cada transporte empieza sin pong previo, incluso en cierres voluntarios donde
             // handleTransportDown no se ejecuta. Un pong viejo invalidaba el socket nuevo.
             heartbeat.reset()
@@ -956,6 +957,13 @@ class SharedWebSocketManager(
             var nextDelayMs = delayMs
             while (isActive) {
                 delay(nextDelayMs)
+
+                // renewalJobs no es thread-safe: dos 200 OK simultáneos podían dejar un bucle fuera del
+                // mapa, que nadie cancela y que renovaba cada 30 s para siempre.
+                if (renewalJobs[accountKey] !== coroutineContext[Job]) {
+                    log.w(tag = TAG) { "Renewal loop for $accountKey stops: superseded by a newer one" }
+                    return@launch
+                }
 
                 val account = sipCoreManager.activeAccounts[accountKey]
                 if (account == null) {

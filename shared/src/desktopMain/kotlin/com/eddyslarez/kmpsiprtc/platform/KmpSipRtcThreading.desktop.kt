@@ -23,3 +23,5 @@ private val desktopDefaultDispatcher: CoroutineDispatcher by lazy {
 internal actual fun platformSharesNetworkManager(): Boolean = true
 
 internal actual fun platformReleasesWebRtcOnDispose(): Boolean = true
+
+internal actual fun platformCreatesCallMediaAtStartup(): Boolean = false

@@ -1,6 +1,7 @@
 package com.eddyslarez.kmpsiprtc.services.livekit
 
 import com.eddyslarez.kmpsiprtc.platform.log
+import com.eddyslarez.kmpsiprtc.platform.platformHttpClient
 import io.ktor.client.*
 import io.ktor.client.plugins.websocket.*
 import io.ktor.websocket.*
@@ -66,7 +67,7 @@ class LiveKitSignalingClient {
                 .replace("http://", "ws://")
                 .replace("https://", "wss://")
 
-            httpClient = HttpClient {
+            httpClient = platformHttpClient {
                 install(WebSockets)
             }
 

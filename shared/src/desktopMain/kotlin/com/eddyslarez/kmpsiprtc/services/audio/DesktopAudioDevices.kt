@@ -246,11 +246,40 @@ internal object AudioDeviceNameMatcher {
     }
 }
 
-/** Selección vigente compartida con el tono de llamada y la grabación, que suenan fuera de WebRTC. */
+/**
+ * Selección vigente compartida con el tono de llamada y la grabación, que suenan fuera de WebRTC.
+ * Cada controlador de audio fija la suya y la suelta al liberarse: al cerrar la conferencia el tono
+ * vuelve a la salida de la llamada o a la del sistema, no a la que se eligió en la sala.
+ */
 internal object DesktopAudioRouting {
-    @Volatile
-    var selectedOutputName: String? = null
+    private val outputs = OwnedDeviceSelection()
+    private val inputs = OwnedDeviceSelection()
 
-    @Volatile
-    var selectedInputName: String? = null
+    val selectedOutputName: String? get() = outputs.current()
+
+    val selectedInputName: String? get() = inputs.current()
+
+    /** `null` = [owner] sigue al dispositivo del sistema y deja de imponer el suyo. */
+    fun setOutput(owner: Any, name: String?) = outputs.set(owner, name)
+
+    fun setInput(owner: Any, name: String?) = inputs.set(owner, name)
+
+    fun release(owner: Any) {
+        outputs.set(owner, null)
+        inputs.set(owner, null)
+    }
+}
+
+/** Dispositivo elegido por varios dueños: manda el último que eligió uno y sigue vivo. */
+internal class OwnedDeviceSelection {
+    private val choices = LinkedHashMap<Any, String>()
+
+    @Synchronized
+    fun set(owner: Any, name: String?) {
+        choices.remove(owner)
+        if (!name.isNullOrBlank()) choices[owner] = name
+    }
+
+    @Synchronized
+    fun current(): String? = choices.values.lastOrNull()
 }

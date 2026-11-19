@@ -63,12 +63,18 @@ internal object AudioRouteResolver {
  */
 internal object DesktopAudioLog {
     const val TAG = "AudioRoute"
+    const val LIFECYCLE_TAG = "AudioLifecycle"
 
-    fun info(message: String) {
+    fun info(message: String) = write(TAG, message)
+
+    /** Creación y liberación de módulos de audio y apertura y cierre de dispositivos, con su id. */
+    fun lifecycle(message: String) = write(LIFECYCLE_TAG, message)
+
+    private fun write(tag: String, message: String) {
         if (SipLogConfig.minLevel == SipLogLevel.NONE) return
         val msg = LogRedactor.redact(message)
-        println("INFO  [$TAG]: $msg")
-        LibraryLogBridge.onLog("INFO", TAG, msg)
+        println("INFO  [$tag]: $msg")
+        LibraryLogBridge.onLog("INFO", tag, msg)
     }
 
     fun describe(name: String?, id: String?): String = "\"${name.orEmpty()}\" (id=${id.orEmpty()})"

@@ -63,7 +63,7 @@ import kotlin.coroutines.resumeWithException
  * Implementacion iOS real para conferencias LiveKit usando el CocoaPod LiveKitClient.
  */
 @OptIn(ExperimentalForeignApi::class)
-actual class ConferenceLiveKitManager actual constructor() {
+actual class ConferenceLiveKitManager actual constructor(@Suppress("UNUSED_PARAMETER") options: ConferenceOptions) {
 
     private val tag = "ConferenceLkManager"
 

@@ -5,6 +5,7 @@ import com.eddyslarez.kmpsiprtc.data.database.entities.AppConfigEntity
 import com.eddyslarez.kmpsiprtc.data.models.AudioDevice
 import com.eddyslarez.kmpsiprtc.data.models.WebRtcConnectionState
 import com.eddyslarez.kmpsiprtc.platform.log
+import com.eddyslarez.kmpsiprtc.platform.platformCreatesCallMediaAtStartup
 import com.eddyslarez.kmpsiprtc.services.audio.AudioDeviceManager
 import com.eddyslarez.kmpsiprtc.services.audio.AudioManager
 import com.eddyslarez.kmpsiprtc.services.webrtc.WebRtcEventListener
@@ -22,7 +23,8 @@ import kotlinx.coroutines.withTimeout
 
 class SipAudioManager(
     private val audioManager: AudioManager,
-    private val webRtcManager: WebRtcManager
+    private val webRtcManager: WebRtcManager,
+    private val createsCallMediaAtStartup: Boolean = platformCreatesCallMediaAtStartup(),
 ) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val audioDeviceManager = AudioDeviceManager()
@@ -36,7 +38,7 @@ class SipAudioManager(
      * Inicializar componentes de audio
      */
     fun initialize() {
-        webRtcManager.initialize()
+        if (createsCallMediaAtStartup) webRtcManager.initialize()
         setupWebRtcAudioListener()
         refreshAudioDevices()
     }

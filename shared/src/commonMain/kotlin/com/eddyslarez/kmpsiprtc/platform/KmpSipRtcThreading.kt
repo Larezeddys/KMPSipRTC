@@ -26,3 +26,10 @@ internal expect fun platformSharesNetworkManager(): Boolean
 
 /** `true` donde `SipCoreManager.dispose()` también libera el motor WebRTC. */
 internal expect fun platformReleasesWebRtcOnDispose(): Boolean
+
+/**
+ * `true` donde el motor WebRTC de las llamadas se crea al arrancar el núcleo SIP. En escritorio es
+ * `false`: la factoría y el módulo de audio nacen con cada llamada, fuera del hilo de la interfaz, y
+ * se liberan al terminar la última.
+ */
+internal expect fun platformCreatesCallMediaAtStartup(): Boolean

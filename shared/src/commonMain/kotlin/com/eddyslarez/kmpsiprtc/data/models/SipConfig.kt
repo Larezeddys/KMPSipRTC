@@ -57,7 +57,19 @@ data class SipConfig(
      *
      * `0` lo desactiva y deja que solo el CANCEL remoto cierre la llamada.
      */
-    val incomingCallTimeoutSeconds: Int = 45
+    val incomingCallTimeoutSeconds: Int = 45,
+    /** Tope de REGISTER por cuenta y de respuestas a desafíos (`RegisterPacer`). false: sin tope, como antes. */
+    val registerPacingEnabled: Boolean = true,
+    /**
+     * Solo se registran por su cuenta (guardián, reconexión, recuperación desde la base) las cuentas que la app
+     * pidió en este proceso (`RequestedAccounts`). false: vale toda cuenta marcada en la base, como antes.
+     */
+    val onlyRequestedAccounts: Boolean = true,
+    /**
+     * Donde la plataforma lo admite (escritorio), el motor WebRTC y el módulo de audio nacen con cada llamada en
+     * vez de al arrancar. false: se crean al arrancar, como antes.
+     */
+    val callMediaOnDemand: Boolean = true,
 ) {
     /**
      * Valida la configuracion y retorna una lista de errores encontrados.

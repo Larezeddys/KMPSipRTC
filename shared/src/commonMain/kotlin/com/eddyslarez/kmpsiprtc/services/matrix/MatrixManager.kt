@@ -12,7 +12,16 @@ import com.eddyslarez.kmpsiprtc.services.calls.CallStateManager
 import com.eddyslarez.kmpsiprtc.services.unified.CallType
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import net.folivo.trixnity.client.*
+import net.folivo.trixnity.client.store.AccountStore
+import net.folivo.trixnity.client.store.KeyStore
+import net.folivo.trixnity.client.store.RoomStore
+import net.folivo.trixnity.core.MatrixServerException
+import org.koin.core.module.Module
 import net.folivo.trixnity.client.room.message.audio
 import net.folivo.trixnity.client.room.message.file
 import net.folivo.trixnity.client.room.message.image
@@ -56,6 +65,8 @@ import net.folivo.trixnity.core.model.events.m.room.CreateEventContent
 import net.folivo.trixnity.core.model.events.m.space.ChildEventContent
 import net.folivo.trixnity.core.model.events.m.call.CallEventContent
 import com.eddyslarez.kmpsiprtc.platform.log
+import com.eddyslarez.kmpsiprtc.platform.matrixHttpClientEngine
+import com.eddyslarez.kmpsiprtc.platform.platformHttpClient
 import com.eddyslarez.kmpsiprtc.utils.generateId
 import io.ktor.client.call.HttpClientCall
 import io.ktor.client.plugins.api.Send
@@ -68,6 +79,7 @@ import io.ktor.client.request.put
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpProtocolVersion
 import io.ktor.http.HttpStatusCode
@@ -91,6 +103,7 @@ import okio.FileSystem
 import okio.Path.Companion.toPath
 import okio.SYSTEM
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 
@@ -126,6 +139,41 @@ private val SkipMatrixKeyUpload = createClientPlugin("SkipMatrixKeyUpload") {
                 body = ByteReadChannel(body.encodeToByteArray()),
                 callContext = request.executionContext,
             )
+        )
+    }
+}
+
+/**
+ * BackOffice borra el dispositivo en cada `POST /v1/auth` (`internal/matrix/device.go`, `LoginDevice`): un token
+ * revocado es normal aquí y se repone con otro `/auth` de la misma cuenta. Trixnity, ante `M_UNKNOWN_TOKEN` sin
+ * `soft_logout`, borra el almacén entero (salas, cronologías) y el login siguiente rehacía el sync inicial de
+ * todas las salas, minutos en cuentas grandes con «Подключение…» sin fin. Marcado como cierre suave, Trixnity solo
+ * detiene el sync y la caché se conserva; un cambio de cuenta la borra aparte, en [MatrixManager.loginWithToken].
+ */
+@OptIn(InternalAPI::class)
+private val SoftLogoutOnRevokedToken = createClientPlugin("SoftLogoutOnRevokedToken") {
+    on(Send) { request ->
+        val call = proceed(request)
+        if (call.response.status != HttpStatusCode.Unauthorized) return@on call
+        val body = softLogoutErrorBody(call.response.bodyAsText()) ?: return@on call
+        HttpClientCall(
+            client,
+            request.build(),
+            HttpResponseData(
+                statusCode = call.response.status,
+                requestTime = call.response.requestTime,
+                headers = Headers.build {
+                    call.response.headers.forEach { name, values ->
+                        val transport = name.equals(HttpHeaders.ContentLength, ignoreCase = true) ||
+                            name.equals(HttpHeaders.ContentEncoding, ignoreCase = true) ||
+                            name.equals(HttpHeaders.TransferEncoding, ignoreCase = true)
+                        if (!transport) appendAll(name, values)
+                    }
+                },
+                version = call.response.version,
+                body = ByteReadChannel(body.encodeToByteArray()),
+                callContext = request.executionContext,
+            ),
         )
     }
 }
@@ -204,8 +252,43 @@ private suspend fun MatrixManager.clearPersistedMatrixCredentials() {
         MatrixModuleFactory.clearPersistedAccountCredentials(matrixStoragePath())
     } catch (error: CancellationException) {
         throw error
-    } catch (error: Exception) {
-        log.w("MatrixManager") { "No se pudieron limpiar credenciales Matrix heredadas (${error::class.simpleName})" }
+    } catch (error: Throwable) {
+        log.w("MatrixManager") { "No se pudieron limpiar credenciales Matrix heredadas (${describeMatrixFailure(error)})" }
+    }
+}
+
+private const val BACKFILL_SETTLE_MS = 1_500L
+private const val BACKFILL_LIMIT = 200
+private const val AUTO_JOIN_ATTEMPTS = 5
+private const val AUTO_JOIN_RETRY_MS = 2_000L
+private const val AUTO_JOIN_GRACE_MS = 4_000L
+private const val HISTORY_PAGE_TIMEOUT_MS = 15_000L
+private const val HISTORY_PAGE_SIZE = 30L
+private const val HISTORY_OPEN_EVENTS = 80
+private const val HISTORY_OPEN_MESSAGES = 30
+private const val HISTORY_START_WAIT_MS = 10_000L
+private const val PREVIEW_MAX_EVENTS = 15
+private const val SYNC_TOKEN_FILE = "sync_token"
+private const val CLIENT_CLOSE_TIMEOUT_MS = 2_500L
+
+/** Conjunto de ids seguro entre hilos: lo tocan el sync, las cargas de historia y la app a la vez. */
+private class MatrixIdSet {
+    private val ids = MutableStateFlow<Set<String>>(emptySet())
+
+    fun add(id: String): Boolean {
+        while (true) {
+            val current = ids.value
+            if (id in current) return false
+            if (ids.compareAndSet(current, current + id)) return true
+        }
+    }
+
+    fun remove(id: String) = ids.update { it - id }
+
+    operator fun contains(id: String): Boolean = id in ids.value
+
+    fun clear() {
+        ids.value = emptySet()
     }
 }
 
@@ -235,10 +318,62 @@ class MatrixManager(
 
     // Control de "sync siempre vivo": queremos estar sincronizando mientras haya
     // sesión. El watchdog reinicia el sync si Trixnity lo deja en STOPPED.
+    @kotlin.concurrent.Volatile
     private var wantSync: Boolean = false
     private var syncWatchdogJob: Job? = null
     // Refleja el estado REAL del sync loop en _connectionState (ver observeSyncStateForConnection).
     private var syncConnectionJob: Job? = null
+    private var syncStartJob: Job? = null
+    private var roomsObserverJob: Job? = null
+    private var timelineObserverJob: Job? = null
+    private var syncTokenJob: Job? = null
+    private var syncHealthUnsubscribe: (() -> Unit)? = null
+    private val clientMutex = Mutex()
+    private val backfillMutex = Mutex()
+    private val backfillJobs = mutableMapOf<String, Job>()
+    // Tras suspender el equipo muchas salas llegan con hueco a la vez: se rellenan de dos en dos.
+    private val backfillPermits = Semaphore(2)
+    private var clientUsesBackofficeToken = false
+    @kotlin.concurrent.Volatile
+    private var recoveryAttempt = 0
+    @kotlin.concurrent.Volatile
+    private var recreationsSinceProgress = 0
+
+    private val syncHealth = MatrixSyncHealthRecorder(::nowMs)
+
+    /** Estado del cliente y del sync para pintar la conexión y para el diagnóstico copiable. */
+    val syncDiagnostics: StateFlow<MatrixSyncDiagnostics> = syncHealth.state
+
+    /** Registra en el diagnóstico cada `/sync` y cada fallo HTTP de Matrix, sin rutas con ids ni tokens. */
+    private val httpProbe = createClientPlugin("MatrixHttpProbe") {
+        on(Send) { request ->
+            val segments = request.url.encodedPathSegments.filter { it.isNotEmpty() }
+            val isSync = segments.lastOrNull() == "sync"
+            val label = "${request.method.value} /" + segments.takeLast(3).joinToString("/") { segment ->
+                if ('%' in segment || segment.first() in "!@#\$") ":id" else segment
+            }
+            if (isSync) syncHealth.syncRequested()
+            try {
+                val call = proceed(request)
+                val status = call.response.status.value
+                when {
+                    status < 400 -> if (isSync) syncHealth.syncHeadersReceived()
+                    isSync -> {
+                        syncHealth.syncFailed("$label -> HTTP $status")
+                        if (status == 400 && request.url.parameters.contains("since")) dropRejectedSyncToken()
+                    }
+                    status != 404 -> syncHealth.httpFailed("$label -> HTTP $status")
+                }
+                call
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                val description = "$label -> ${describeMatrixFailure(error)}"
+                if (isSync) syncHealth.syncFailed(description) else syncHealth.httpFailed(description)
+                throw error
+            }
+        }
+    }
 
     // Referencia a SipCoreManager para notificar cambios de estado
     private var sipCoreManager: com.eddyslarez.kmpsiprtc.core.SipCoreManager? = null
@@ -304,12 +439,177 @@ class MatrixManager(
         try {
             log.d { "Initializing Matrix client..." }
             _connectionState.value = MatrixConnectionState.Initialized
+            syncHealth.update { it.copy(storePath = runCatching { matrixStoragePath() }.getOrNull()) }
+            MatrixRuntime.attach(this)
             log.d { "Matrix manager initialized" }
         } catch (e: Exception) {
             log.e(TAG, { "Error initializing Matrix: $e" })
             throw e
         }
     }
+
+    @OptIn(kotlin.time.ExperimentalTime::class)
+    private fun nowMs(): Long = kotlin.time.Clock.System.now().toEpochMilliseconds()
+
+    /**
+     * Configuración común de todos los clientes. El long-poll va en milisegundos: con `.seconds` sobre
+     * los 30000 de [MatrixConfig.syncTimeout] cada `/sync` esperaba hasta 8 h 20 min, y una conexión
+     * muerta tras suspender o cambiar de red dejaba el chat congelado ese tiempo.
+     */
+    private fun clientConfiguration(skipKeyUpload: Boolean): MatrixClientConfiguration.() -> Unit = {
+        syncLoopTimeout = config.syncTimeout.milliseconds
+        installBackofficeMessageSerialization()
+        val probe = httpProbe
+        val softLogout = config.softLogoutOnRevokedToken
+        httpClientEngine = matrixHttpClientEngine()
+        httpClientConfig = {
+            if (skipKeyUpload) {
+                install(SkipMatrixKeyUpload)
+                if (softLogout) install(SoftLogoutOnRevokedToken)
+            }
+            install(probe)
+        }
+    }
+
+    /**
+     * Crea el cliente sobre el almacén persistente y, si la base está bloqueada por otro proceso o
+     * dañada (cierre sucio, migración rota), lo reintenta sin perder la sesión: base dañada apartada y
+     * otra limpia; bloqueada o sin SQLite nativo, almacén en memoria para esta ejecución.
+     */
+    private suspend fun createClientWithStoreRecovery(
+        create: suspend (repositories: Module, media: Module) -> Result<MatrixClient>,
+    ): Result<MatrixClient> {
+        val path = matrixStoragePath()
+        suspend fun attempt(modules: Pair<Module, Module>): Result<MatrixClient> = try {
+            create(modules.first, modules.second)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            Result.failure(error)
+        }
+
+        val first = attempt(MatrixModuleFactory.createPersistentModules(path))
+        val error = first.exceptionOrNull() ?: return first
+        return when (matrixStoreProblem(error)) {
+            MatrixStoreProblem.DAMAGED -> {
+                log.w(TAG) { "Almacén Matrix dañado (${describeMatrixFailure(error)}); se aparta y se crea otro" }
+                MatrixModuleFactory.quarantinePersistentStore(path)
+                deleteSavedSyncToken()
+                val retry = attempt(MatrixModuleFactory.createPersistentModules(path))
+                val retryError = retry.exceptionOrNull() ?: return retry
+                MatrixModuleFactory.markInMemory("damaged store: ${describeMatrixFailure(retryError)}")
+                attempt(MatrixModuleFactory.createInMemoryModules())
+            }
+            MatrixStoreProblem.UNAVAILABLE -> {
+                log.w(TAG) { "Almacén Matrix no disponible (${describeMatrixFailure(error)}); se usa memoria" }
+                MatrixModuleFactory.markInMemory(describeMatrixFailure(error))
+                attempt(MatrixModuleFactory.createInMemoryModules())
+            }
+            null -> first
+        }
+    }
+
+    private fun markClientAttached(client: MatrixClient, fresh: Boolean) {
+        val now = nowMs()
+        syncHealth.update {
+            it.copy(
+                hasClient = true,
+                wantSync = wantSync,
+                userId = client.userId.full,
+                deviceId = client.deviceId,
+                homeserver = client.baseUrl.toString(),
+                storePath = runCatching { matrixStoragePath() }.getOrNull(),
+                storeMode = MatrixModuleFactory.lastStoreMode,
+                clientCreatedAtMs = now,
+                lastSyncResponseAtMs = if (fresh) null else it.lastSyncResponseAtMs,
+                lastSyncRequestAtMs = if (fresh) null else it.lastSyncRequestAtMs,
+                lastLoginFailure = if (fresh) null else it.lastLoginFailure,
+            )
+        }
+    }
+
+    /** No bloquea: `startSync()` espera a que Trixnity registre el filtro, que reintenta sin fin sin red. */
+    private fun launchSync(client: MatrixClient) {
+        syncStartJob?.cancel()
+        syncStartJob = scope.launch { startSyncSafely(client) }
+    }
+
+    private suspend fun startSyncSafely(client: MatrixClient) {
+        try {
+            client.startSync()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            log.w(TAG) { "startSync falló: ${describeMatrixFailure(error)}" }
+            syncHealth.httpFailed("startSync -> ${describeMatrixFailure(error)}")
+        }
+    }
+
+    private fun attachClientObservers(client: MatrixClient) {
+        wantSync = true
+        launchSync(client)
+        observeSyncStateForConnection()
+        observeMatrixChanges()
+        setupWebRtcListener()
+        startSyncWatchdog()
+    }
+
+    /** Cancela lo que observa al cliente actual; el vigilante del gestor sigue vivo. */
+    private suspend fun detachClientJobs() {
+        syncStartJob?.cancel()
+        syncStartJob = null
+        syncConnectionJob?.cancel()
+        syncConnectionJob = null
+        roomsObserverJob?.cancel()
+        roomsObserverJob = null
+        timelineObserverJob?.cancel()
+        timelineObserverJob = null
+        syncTokenJob?.cancel()
+        syncTokenJob = null
+        syncHealthUnsubscribe?.invoke()
+        syncHealthUnsubscribe = null
+        highlightCountsUnsubscribe?.invoke()
+        highlightCountsUnsubscribe = null
+        followJob?.cancel()
+        followJob = null
+        spaceChildJobs.values.forEach { it.cancel() }
+        spaceChildJobs.clear()
+        backfillMutex.withLock {
+            backfillJobs.values.forEach { it.cancel() }
+            backfillJobs.clear()
+        }
+    }
+
+    private fun isSessionRevoked(client: MatrixClient): Boolean = when (client.loginState.value) {
+        MatrixClient.LoginState.LOGGED_OUT, MatrixClient.LoginState.LOGGED_OUT_SOFT -> true
+        else -> false
+    }
+
+    /**
+     * Cierra el cliente y espera a que acabe su ámbito, que es cuando Trixnity cierra su base Room: abrir otro
+     * cliente (o borrar los archivos) con la anterior aún abierta podía dar «database is locked» y un
+     * almacén en memoria.
+     */
+    private suspend fun closeClient(client: MatrixClient) {
+        try {
+            withTimeoutOrNull(CLIENT_CLOSE_TIMEOUT_MS) { client.closeSuspending() }
+        } catch (error: CancellationException) {
+            client.close()
+            throw error
+        } catch (error: Throwable) {
+            log.w(TAG) { "No se pudo cerrar el cliente Matrix: ${error.message}" }
+        }
+    }
+
+    /** El `since` solo vale sobre la base persistente que lo produjo y con sus salas dentro. */
+    private suspend fun storeMatchesSince(client: MatrixClient): Boolean =
+        MatrixModuleFactory.lastStoreMode == "persistent" && try {
+            client.di.get<RoomStore>().getAll().first().isNotEmpty()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            false
+        }
 
     /**
      * Resuelve el baseUrl real del homeserver. Si [MatrixConfig.enableWellKnownDiscovery]
@@ -324,7 +624,7 @@ class MatrixManager(
         }
         val domain = userId.substringAfter(":", "").takeIf { it.isNotBlank() }
         val seed = explicit ?: domain?.let { "https://$it" } ?: config.homeserverUrl
-        return seed.serverDiscovery().getOrElse {
+        return seed.serverDiscovery(httpClientEngine = matrixHttpClientEngine()).getOrElse {
             log.w(TAG) { "serverDiscovery failed for '$seed', using fallback: ${it.message}" }
             Url(explicit ?: config.homeserverUrl)
         }
@@ -370,20 +670,18 @@ class MatrixManager(
         wantSync = false
         syncWatchdogJob?.cancel()
         syncWatchdogJob = null
-        syncConnectionJob?.cancel()
-        syncConnectionJob = null
-        followJob?.cancel()
-        followJob = null
+        detachClientJobs()
         followedRoom = null
-        spaceChildJobs.values.forEach { it.cancel() }
-        spaceChildJobs.clear()
         stopHighlightCounts()
 
-        runCatching { matrixClient?.close() }
-            .onFailure { log.w(TAG) { "No se pudo cerrar el cliente Matrix anterior: ${it.message}" } }
+        matrixClient?.let { closeClient(it) }
         matrixClient = null
         storedAccessToken = null
         storedUserId = null
+        clientUsesBackofficeToken = false
+        recoveryAttempt = 0
+        recreationsSinceProgress = 0
+        syncHealth.update { it.copy(hasClient = false, wantSync = false, syncState = null, loginState = null) }
 
         _connectionState.value = MatrixConnectionState.Disconnected
         _rooms.value = emptyList()
@@ -391,7 +689,10 @@ class MatrixManager(
         _messages.value = emptyMap()
         _spaceChildren.value = emptyMap()
         historicalLoaded.clear()
-        oldestLoaded.clear()
+        previewLoaded.clear()
+        historyCursors.value = emptyMap()
+        latestPrevBatch.value = emptyMap()
+        rejectedHistoryTokens.clear()
     }
 
     /**
@@ -434,39 +735,32 @@ class MatrixManager(
                 initialDeviceDisplayName = config.deviceDisplayName,
                 repositoriesModule = reposModule,
                 mediaStoreModule = mediaModule,
-                configuration = {
-                    syncLoopTimeout = config.syncTimeout.seconds
-                    installBackofficeMessageSerialization()
-                }
+                configuration = clientConfiguration(skipKeyUpload = false),
             )
 
             loginResult.onSuccess { client ->
                 matrixClient = client
                 storedUserId = client.userId.full
+                clientUsesBackofficeToken = false
                 writeLastUser(client.userId.full)
                 log.d { "Login exitoso para $userId (resolved: ${storedUserId})" }
-
-                // Iniciar sincronizacion
-                wantSync = true
-                client.startSync()
+                markClientAttached(client, fresh = true)
                 // NO marcar Connected aquí: el estado se liga al syncState real (RUNNING).
-                observeSyncStateForConnection()
-                log.d { "Sincronizacion iniciada; estado ligado a syncState real" }
-
-                observeMatrixChanges()
-                setupWebRtcListener()
-                startSyncWatchdog()
-                log.d { "Observando cambios de Matrix..." }
+                attachClientObservers(client)
             }.onFailure { error ->
-                log.e(TAG) { "Login fallido: $error" }
+                log.e(TAG) { "Login fallido: ${describeMatrixFailure(error)}" }
+                syncHealth.loginFailed(error)
                 _connectionState.value = MatrixConnectionState.Error(error.message ?: "Unknown error")
                 return Result.failure(error)
             }
 
             Result.success(Unit)
 
-        } catch (e: Exception) {
-            log.e(TAG) { "Login fallido con excepcion: $e" }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            log.e(TAG) { "Login fallido con excepcion: ${describeMatrixFailure(e)}" }
+            syncHealth.loginFailed(e)
             _connectionState.value = MatrixConnectionState.Error(e.message ?: "Unknown error")
             Result.failure(e)
         }
@@ -494,28 +788,21 @@ class MatrixManager(
             )
 
             // Intentar recuperar sesion desde el almacenamiento
+            // La sesión guardada viene del backoffice y su token no tiene device:
+            // sin la subida simulada el sync intentaría subir one-time keys y Synapse las rechaza.
             val clientResult = MatrixClient.fromStore(
                 repositoriesModule = reposModule,
                 mediaStoreModule = mediaModule,
-                configuration = {
-                    syncLoopTimeout = config.syncTimeout.seconds
-                    installBackofficeMessageSerialization()
-                    // La sesión guardada viene del backoffice y su token no tiene device:
-                    // sin esto el sync intentaría subir one-time keys y Synapse las rechaza.
-                    httpClientConfig = { install(SkipMatrixKeyUpload) }
-                }
+                configuration = clientConfiguration(skipKeyUpload = true),
             )
 
             clientResult.onSuccess { client ->
                 if (client != null) {
                     matrixClient = client
                     storedUserId = client.userId.full
-                    wantSync = true
-                    client.startSync()
-                    observeSyncStateForConnection()
-                    observeMatrixChanges()
-                    setupWebRtcListener()
-                    startSyncWatchdog()
+                    clientUsesBackofficeToken = true
+                    markClientAttached(client, fresh = true)
+                    attachClientObservers(client)
                     log.d { "Login from store successful (${client.userId.full})" }
                 } else {
                     log.d { "No stored session found" }
@@ -523,15 +810,19 @@ class MatrixManager(
                     return Result.failure(Exception("No stored session"))
                 }
             }.onFailure { error ->
-                log.e(TAG, { "Error loading from store: $error" })
+                log.e(TAG, { "Error loading from store: ${describeMatrixFailure(error)}" })
+                syncHealth.loginFailed(error)
                 _connectionState.value = MatrixConnectionState.Error(error.message ?: "Unknown error")
                 return Result.failure(error)
             }
 
             Result.success(Unit)
 
-        } catch (e: Exception) {
-            log.e(TAG, { "Login from store failed: $e" })
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            log.e(TAG, { "Login from store failed: ${describeMatrixFailure(e)}" })
+            syncHealth.loginFailed(e)
             _connectionState.value = MatrixConnectionState.Error(e.message ?: "Unknown error")
             Result.failure(e)
         }
@@ -554,6 +845,26 @@ class MatrixManager(
         refreshToken: String? = null,
         homeserverUrl: String? = null,
         deviceId: String? = null,
+    ): Result<Unit> = clientMutex.withLock {
+        // Fuera del hilo que llama (en escritorio, el EDT): el login abre la base y toca disco.
+        withContext(Dispatchers.Default) {
+            loginWithTokenLocked(userId, accessToken, refreshToken, homeserverUrl, deviceId)
+        }
+    }
+
+    private fun failTokenLogin(error: Throwable): Result<Unit> {
+        log.e(TAG) { "Login con token fallido: ${describeMatrixFailure(error)}" }
+        syncHealth.loginFailed(error)
+        _connectionState.value = MatrixConnectionState.Error(error.message ?: "Unknown error")
+        return Result.failure(error)
+    }
+
+    private suspend fun loginWithTokenLocked(
+        userId: String,
+        accessToken: String,
+        refreshToken: String?,
+        homeserverUrl: String?,
+        deviceId: String?,
     ): Result<Unit> {
         return try {
             if (accessToken.isBlank()) {
@@ -569,13 +880,13 @@ class MatrixManager(
 
             // whoami: confirma el mxid real y obtiene el deviceId asociado al token.
             val who = whoAmIWithToken(base, accessToken)
-                ?: return Result.failure(
+                ?: return failTokenLogin(
                     IllegalStateException("Matrix whoami falló (token inválido o sin acceso al homeserver)")
                 )
             val resolvedUserId = who.first
             val resolvedDeviceId = who.second?.takeIf { it.isNotBlank() }
                 ?: deviceId?.takeIf { it.isNotBlank() }
-                ?: return Result.failure(IllegalStateException("Matrix token has no verifiable deviceId"))
+                ?: return failTokenLogin(IllegalStateException("Matrix token has no verifiable deviceId"))
 
             // El userId de /auth y la identidad del token deben describir la misma
             // cuenta. No tocar el cliente ni el store local si no coinciden.
@@ -584,6 +895,7 @@ class MatrixManager(
                     "Matrix auth userId no coincide con whoami (auth=$userId, whoami=$resolvedUserId)"
                 )
                 log.e(TAG) { error.message ?: "Matrix userId mismatch" }
+                syncHealth.loginFailed(error)
                 return Result.failure(error)
             }
 
@@ -601,54 +913,42 @@ class MatrixManager(
             // Eliminar una vez la cuenta persistida por versiones anteriores y
             // conservar únicamente la cache de salas/eventos para esta cuenta.
             clearPersistedMatrixCredentials()
-            val (reposModule, mediaModule) = MatrixModuleFactory.createPersistentModules(
-                matrixStoragePath()
-            )
 
-            val loginResult = MatrixClient.loginWith(
-                baseUrl = baseUrl,
-                repositoriesModuleFactory = { reposModule },
-                mediaStoreModuleFactory = { mediaModule },
-                getLoginInfo = { _ ->
-                    Result.success(
-                        MatrixClient.LoginInfo(
-                            userId = UserId(resolvedUserId),
-                            deviceId = resolvedDeviceId,
-                            accessToken = accessToken,
-                            refreshToken = refreshToken?.takeIf { it.isNotBlank() },
-                        )
-                    )
-                },
-                configuration = {
-                    syncLoopTimeout = config.syncTimeout.seconds
-                    installBackofficeMessageSerialization()
-                    httpClientConfig = { install(SkipMatrixKeyUpload) }
-                },
+            val loginInfo = MatrixClient.LoginInfo(
+                userId = UserId(resolvedUserId),
+                deviceId = resolvedDeviceId,
+                accessToken = accessToken,
+                refreshToken = refreshToken?.takeIf { it.isNotBlank() },
             )
+            val loginResult = createClientWithStoreRecovery { repositories, media ->
+                MatrixClient.loginWith(
+                    baseUrl = baseUrl,
+                    repositoriesModuleFactory = { repositories },
+                    mediaStoreModuleFactory = { media },
+                    getLoginInfo = { _ -> Result.success(loginInfo) },
+                    configuration = clientConfiguration(skipKeyUpload = true),
+                )
+            }
 
             loginResult.onSuccess { client ->
                 matrixClient = client
                 storedAccessToken = accessToken
                 storedUserId = client.userId.full
+                clientUsesBackofficeToken = true
                 writeLastUser(client.userId.full)
                 log.d(TAG) { "Login con token OK (${storedUserId}, device=$resolvedDeviceId)" }
-                wantSync = true
-                client.startSync()
-                observeSyncStateForConnection()
-                observeMatrixChanges()
-                setupWebRtcListener()
-                startSyncWatchdog()
+                markClientAttached(client, fresh = true)
+                seedSavedSyncToken(client)
+                attachClientObservers(client)
             }.onFailure { error ->
-                log.e(TAG) { "Login con token fallido: $error" }
-                _connectionState.value = MatrixConnectionState.Error(error.message ?: "Unknown error")
-                return Result.failure(error)
+                return failTokenLogin(error)
             }
 
             Result.success(Unit)
-        } catch (e: Exception) {
-            log.e(TAG) { "Login con token excepción: $e" }
-            _connectionState.value = MatrixConnectionState.Error(e.message ?: "Unknown error")
-            Result.failure(e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            failTokenLogin(e)
         }
     }
 
@@ -659,21 +959,25 @@ class MatrixManager(
      * que no se puede usar [authedHttpClient]).
      */
     private suspend fun whoAmIWithToken(baseUrl: String, accessToken: String): Pair<String, String?>? {
-        val client = io.ktor.client.HttpClient()
+        val client = platformHttpClient()
         return try {
             val response = client.get("${baseUrl.trimEnd('/')}/_matrix/client/v3/account/whoami") {
                 header("Authorization", "Bearer $accessToken")
             }
             if (response.status.value != 200) {
                 log.w(TAG) { "whoami HTTP ${response.status}" }
+                syncHealth.httpFailed("GET /account/whoami -> HTTP ${response.status.value}")
                 return null
             }
             val obj = json.parseToJsonElement(response.bodyAsText()).jsonObject
             val uid = obj["user_id"]?.jsonPrimitive?.contentOrNull ?: return null
             val dev = obj["device_id"]?.jsonPrimitive?.contentOrNull
             uid to dev
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             log.w(TAG) { "whoami fallo: ${e.message}" }
+            syncHealth.httpFailed("GET /account/whoami -> ${describeMatrixFailure(e)}")
             null
         } finally {
             runCatching { client.close() }
@@ -918,207 +1222,251 @@ class MatrixManager(
 
     /**
      * Asegura que el sync esté corriendo (foreground, red recuperada, etc.).
-     * Idempotente.
+     * Idempotente: solo reinicia si lleva tiempo sin respuesta o está detenido.
      */
     suspend fun resumeSync() {
-        val client = matrixClient ?: return
-        try {
-            if (client.syncState.value != SyncState.RUNNING && client.syncState.value != SyncState.STARTED) {
-                log.d(TAG) { "resumeSync: (re)starting sync, state=${client.syncState.value}" }
-                client.startSync()
-            }
-        } catch (e: Exception) {
-            log.w(TAG) { "resumeSync failed: ${e.message}" }
-        }
+        refreshSync("resume")
     }
 
     /**
-     * Watchdog que mantiene el sync SIEMPRE vivo: observa [MatrixClient.syncState]
-     * y, si Trixnity lo deja en STOPPED mientras seguimos logueados ([wantSync]),
-     * lo reinicia con un pequeño backoff. Garantiza reconexión automática en
-     * Desktop (red caída, errores) y en Android mientras el proceso siga vivo.
+     * Pone al día el sync sin cerrar la sesión. Con [force] reinicia también una petición que parece sana
+     * (botón «Обновить», red recuperada: la conexión de la petición en curso puede estar muerta); sin él,
+     * solo si no hay respuesta reciente o el bucle está detenido. Después repasa la sala abierta.
      */
+    fun refreshSync(reason: String, force: Boolean = false) {
+        scope.launch {
+            val client = matrixClient ?: return@launch
+            if (!wantSync || isSessionRevoked(client)) return@launch
+            val last = syncHealth.state.value.lastSyncResponseAtMs
+            val stale = last == null || nowMs() - last > MatrixSyncPolicy.FRESH_MS
+            if (force || stale || client.syncState.value == SyncState.STOPPED) restartSync(client, reason)
+            followedRoom?.let { scheduleTimelineBackfill(listOf(it), reason) }
+        }
+    }
+
+    /** Repasa contra el servidor los últimos eventos de [roomId] y rellena el hueco hasta lo ya cargado. */
+    fun catchUpRoom(roomId: String) {
+        if (roomId.isBlank() || matrixClient == null) return
+        followRoom(roomId)
+        scheduleTimelineBackfill(listOf(roomId), "catch-up")
+    }
+
     /**
-     * Refleja el estado REAL del sync loop de Trixnity en [_connectionState].
-     *
-     * ANTES: los tres flujos de login marcaban `Connected` justo después de llamar a
-     * `startSync()`, que solo LANZA el loop — no confirma que autentique ni llegue a
-     * RUNNING. Si el `/sync` falla (token SSO inválido, homeserver/proxy que no reenvía
-     * `/sync`, sala cifrada sin claves), la app mostraba "Connected" pero no enviaba ni
-     * recibía nada, de forma totalmente invisible. Ahora el estado sigue al syncState real
-     * y CADA transición queda logueada, así el log revela la causa (401/404/timeout de /sync).
+     * Refleja el estado REAL del sync en [_connectionState] con [MatrixSyncPolicy.connectionState]:
+     * «conectado» exige una respuesta de `/sync` reciente, y una sesión cerrada por el servidor se publica
+     * como error con `M_UNKNOWN_TOKEN` para que la app pida credenciales nuevas a BackOffice.
      */
     private fun observeSyncStateForConnection() {
         val client = matrixClient ?: return
         syncConnectionJob?.cancel()
         syncConnectionJob = scope.launch {
-            client.syncState.collect { state ->
-                log.d(TAG) { "Matrix syncState = $state (wantSync=$wantSync)" }
-                when (state) {
-                    SyncState.RUNNING, SyncState.STARTED ->
-                        _connectionState.value = MatrixConnectionState.Connected
-                    SyncState.STOPPED ->
-                        _connectionState.value =
-                            if (wantSync) MatrixConnectionState.Connecting
-                            else MatrixConnectionState.Disconnected
-                    else -> {
-                        // INITIAL_SYNC / ERROR / TIMEOUT / reconexión: si aún no llegamos a
-                        // Connected, mostramos Connecting (el sync todavía no está vivo). Si ya
-                        // estábamos Connected, mantenemos (el loop reintenta solo). El log de
-                        // arriba deja constancia del estado real para diagnóstico.
-                        if (_connectionState.value != MatrixConnectionState.Connected) {
-                            _connectionState.value = MatrixConnectionState.Connecting
-                        }
-                    }
+            var wasLoggedIn = false
+            combine(
+                client.syncState,
+                client.loginState,
+                syncHealth.state.map { it.lastSyncResponseAtMs }.distinctUntilChanged(),
+            ) { state, login, _ -> state to login }
+                .collect { (state, login) ->
+                    log.d(TAG) { "Matrix syncState = $state login=$login (wantSync=$wantSync)" }
+                    // Un cierre duro vacía el almacén: el since guardado ya no corresponde a nada.
+                    if (wasLoggedIn && login == MatrixClient.LoginState.LOGGED_OUT) deleteSavedSyncToken()
+                    if (login == MatrixClient.LoginState.LOGGED_IN) wasLoggedIn = true
+                    publishConnectionState(client)
                 }
-            }
         }
     }
 
-    // Reintentos consecutivos del watchdog desde el último STOPPED (se resetea
-    // en cuanto el sync vuelve a RUNNING/STARTED).
-    private var watchdogRetryCount: Int = 0
+    private fun publishConnectionState(client: MatrixClient) {
+        if (matrixClient !== client) return
+        val revoked = isSessionRevoked(client)
+        _connectionState.value = MatrixSyncPolicy.connectionState(
+            syncState = client.syncState.value,
+            loggedOut = revoked,
+            wantSync = wantSync,
+            lastSyncResponseAtMs = syncHealth.state.value.lastSyncResponseAtMs,
+            nowMs = nowMs(),
+        )
+        syncHealth.update {
+            it.copy(
+                hasClient = true,
+                wantSync = wantSync,
+                syncState = client.syncState.value.name,
+                loginState = client.loginState.value?.name,
+                initialSyncDone = client.initialSyncDone.value,
+                joinedRooms = _rooms.value.size,
+                invitedRooms = pendingInviteJoins.value.size,
+            )
+        }
+    }
 
+    /**
+     * Vigilante del gestor (uno para todos los clientes que se sucedan): cada [MatrixSyncPolicy.TICK_MS]
+     * recalcula el estado, reinicia el sync al despertar el equipo y, si `/sync` deja de responder,
+     * lo reinicia con espera creciente y sin rendirse; cada pocos intentos rehace el cliente.
+     */
     private fun startSyncWatchdog() {
-        syncWatchdogJob?.cancel()
-        watchdogRetryCount = 0
-        val client = matrixClient ?: return
+        if (syncWatchdogJob?.isActive == true) return
+        recoveryAttempt = 0
         syncWatchdogJob = scope.launch {
-            client.syncState.collect { state ->
-                when (state) {
-                    SyncState.RUNNING, SyncState.STARTED -> watchdogRetryCount = 0
-                    SyncState.STOPPED -> if (wantSync) handleSyncStopped()
-                    else -> {}
+            var previousTick = nowMs()
+            while (isActive) {
+                delay(MatrixSyncPolicy.TICK_MS)
+                val now = nowMs()
+                val woke = MatrixSyncPolicy.isWake(previousTick, now)
+                val gap = now - previousTick
+                previousTick = now
+                if (!wantSync) continue
+                val client = matrixClient ?: continue
+                publishConnectionState(client)
+                if (isSessionRevoked(client)) continue
+                if (woke && config.recoverStalledSync) {
+                    log.w(TAG) { "Equipo reanudado tras ${gap / 1000} s sin tick: se reinicia el sync" }
+                    restartSync(client, "wake after ${gap / 1000}s")
+                    continue
+                }
+                val health = syncHealth.state.value
+                val lastProgress = maxOf(
+                    health.lastSyncResponseAtMs ?: 0L,
+                    health.clientCreatedAtMs ?: 0L,
+                    health.lastRecoveryAtMs ?: 0L,
+                )
+                val state = client.syncState.value
+                if (!config.recoverStalledSync && state != SyncState.STOPPED) continue
+                if (!MatrixSyncPolicy.isStalled(state, lastProgress, now)) continue
+                val attempt = recoveryAttempt + 1
+                if (now - (health.lastRecoveryAtMs ?: 0L) < MatrixSyncPolicy.backoffMs(attempt)) continue
+                recoveryAttempt = attempt
+                val reason = "no /sync response, state=$state, attempt $attempt"
+                when (MatrixSyncPolicy.recoveryFor(attempt, canRecreate = config.recoverStalledSync)) {
+                    MatrixSyncRecovery.RESTART_SYNC -> restartSync(client, reason)
+                    MatrixSyncRecovery.RECREATE_CLIENT -> if (!recreateClient(reason)) restartSync(client, reason)
                 }
             }
         }
     }
 
-    /**
-     * Reintenta reiniciar el sync con backoff mientras `wantSync` siga activo.
-     *
-     * OJO: `MatrixClient.startSync()` (Trixnity) hace
-     * `checkNotNull(accountStore.getAccount()?.filterId)` — ese filterId solo
-     * se registra una vez, en la construcción del MatrixClient (login/fromStore).
-     * Si el sync quedó STOPPED con el filterId en un estado inconsistente, un
-     * simple `startSync()` vuelve a fallar SIEMPRE con
-     * "Required value was null.", y como `syncState` es un StateFlow que no
-     * re-emite el mismo valor, el `collect` de arriba nunca vuelve a disparar
-     * — el chat quedaba muerto hasta reiniciar la app. Por eso este método
-     * hace su PROPIO bucle de reintentos (no depende de nuevas emisiones) y,
-     * tras varios fallos, recrea el cliente completo vía [hardReconnect] en
-     * vez de insistir con `startSync()` sobre un cliente que no se recupera.
-     */
-    private suspend fun handleSyncStopped() {
-        while (wantSync && matrixClient != null) {
-            watchdogRetryCount++
-            val backoffMs = (2000L shl (watchdogRetryCount - 1).coerceAtMost(4)).coerceAtMost(30_000L)
-            log.w(TAG) { "Sync STOPPED de forma inesperada — reintento #$watchdogRetryCount en ${backoffMs}ms" }
-            delay(backoffMs)
-            if (!wantSync) return
-
-            if (watchdogRetryCount > 3) {
-                log.w(TAG) { "startSync() no se recupera tras $watchdogRetryCount intentos — recreando cliente Matrix desde el store" }
-                if (hardReconnect()) return
-                continue
-            }
-
+    /** Corta la petición en curso (puede ir por una conexión muerta) y vuelve a lanzar el bucle. */
+    private fun restartSync(client: MatrixClient, reason: String) {
+        log.w(TAG) { "Reinicio del sync Matrix: $reason" }
+        syncHealth.recovered(reason, recreated = false)
+        syncStartJob?.cancel()
+        syncStartJob = scope.launch {
             try {
-                matrixClient?.startSync()
-                log.d(TAG) { "Sync reiniciado por watchdog (intento #$watchdogRetryCount)" }
-                // startSync() solo lanza el loop; confirmamos que de verdad llegó
-                // a correr antes de dar el watchdog por satisfecho.
-                delay(3000)
-                val state = matrixClient?.syncState?.value
-                if (state == SyncState.RUNNING || state == SyncState.STARTED) {
-                    watchdogRetryCount = 0
-                    return
-                }
-            } catch (e: Exception) {
-                log.w(TAG) { "Watchdog restart failed (intento #$watchdogRetryCount): ${e.message}" }
-                // "Required value was null." es el checkNotNull(filterId) de
-                // Trixnity: el account store fue limpiado (logout interno tras
-                // un 401/M_UNKNOWN_TOKEN — típico cuando la web hace login con
-                // la misma cuenta y el server revoca el token del device). En
-                // ese estado NINGÚN startSync() sobre este cliente volverá a
-                // funcionar; los 3 reintentos con backoff solo alargaban el
-                // corte visible (~30s de banner). Escalamos ya: recrear cliente
-                // y, si tampoco hay sesión persistida, Error inmediato para que
-                // la app relance el login vía backoffice sin más espera.
-                if (e.message?.contains("Required value was null") == true) {
-                    log.w(TAG) { "filterId perdido (sesión invalidada por el server) — escalando a hardReconnect sin más reintentos" }
-                    if (hardReconnect()) return
-                    if (wantSync) {
-                        _connectionState.value =
-                            MatrixConnectionState.Error("Matrix session invalidated by server")
-                    }
-                    return
-                }
+                client.cancelSync()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                log.w(TAG) { "cancelSync falló: ${describeMatrixFailure(error)}" }
             }
-        }
-        // Si salimos del while sin recuperar el sync y TODAVÍA queríamos estar
-        // conectados (wantSync=true), es porque hardReconnect() falló de forma
-        // definitiva (p.ej. "No stored session") y dejó matrixClient=null —
-        // eso hace que la condición del while ya no se cumpla y el bucle
-        // termine en silencio. Sin esta línea, _connectionState se quedaba
-        // clavado en el valor que loginFromStore() le puso de camino
-        // (Disconnected — el MISMO que usa un logout intencional del
-        // usuario), así que la app nunca se enteraba de que debía reintentar
-        // el login: el chat quedaba "Нет соединения" para siempre aunque el
-        // usuario nunca cerró sesión. Marcar Error (en vez de reusar
-        // Disconnected) es lo que le permite a MatrixVM distinguirlo de un
-        // logout real y disparar su propio reintento.
-        if (wantSync) {
-            _connectionState.value =
-                MatrixConnectionState.Error("Sync recovery failed: no se pudo recrear la sesión de Matrix")
+            startSyncSafely(client)
         }
     }
 
     /**
-     * Cierra el MatrixClient actual (puede haber quedado en un estado interno
-     * inconsistente tras el STOPPED) y lo recrea desde el store local
-     * persistido — mismo camino que el login automático al abrir la app, que
-     * SÍ vuelve a registrar el filtro de sync si hace falta. No toca la
-     * sesión del servidor ni borra datos locales (a diferencia de [logout]).
+     * Rehace el cliente con el mismo token y el mismo almacén, sin cerrar la sesión en el servidor. La
+     * primera vez conserva el `since` (la base local corresponde a él); si tampoco así vuelve a
+     * sincronizar, la siguiente arranca un sync inicial. Si el cliente nuevo no se puede crear (sin red),
+     * el viejo sigue funcionando.
      */
-    private suspend fun hardReconnect(): Boolean {
-        return try {
-            runCatching { matrixClient?.close() }
-            matrixClient = null
-            syncConnectionJob?.cancel()
-            syncConnectionJob = null
-            val result = loginFromStore()
-            result.onFailure { error ->
-                log.e(TAG) { "hardReconnect: loginFromStore falló: ${error.message}" }
-            }
-            result.isSuccess
-        } catch (e: Exception) {
-            log.e(TAG) { "hardReconnect fallo: ${e.message}" }
-            _connectionState.value = MatrixConnectionState.Error(e.message ?: "Reconnect failed")
-            false
+    private suspend fun recreateClient(reason: String): Boolean = clientMutex.withLock {
+        val old = matrixClient ?: return@withLock false
+        if (!wantSync) return@withLock false
+        val account = try {
+            old.di.get<AccountStore>().getAccount()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            null
         }
+        val accessToken = account?.accessToken
+        if (account == null || accessToken == null) {
+            log.w(TAG) { "No se puede rehacer el cliente Matrix sin token vigente ($reason)" }
+            return@withLock false
+        }
+        log.w(TAG) { "Se rehace el cliente Matrix: $reason" }
+        syncHealth.recovered(reason, recreated = true)
+        val carriedBatchToken = account.syncBatchToken.takeIf { recreationsSinceProgress == 0 && config.persistSyncToken }
+        recreationsSinceProgress++
+        syncStartJob?.cancel()
+        runCatching { old.cancelSync() }
+        val loginInfo = MatrixClient.LoginInfo(
+            userId = account.userId,
+            deviceId = account.deviceId,
+            accessToken = accessToken,
+            refreshToken = account.refreshToken,
+        )
+        val created = createClientWithStoreRecovery { repositories, media ->
+            MatrixClient.loginWith(
+                baseUrl = old.baseUrl,
+                repositoriesModuleFactory = { repositories },
+                mediaStoreModuleFactory = { media },
+                getLoginInfo = { _ -> Result.success(loginInfo) },
+                configuration = clientConfiguration(skipKeyUpload = clientUsesBackofficeToken),
+            )
+        }
+        val client = created.getOrElse { error ->
+            log.e(TAG) { "No se pudo rehacer el cliente Matrix: ${describeMatrixFailure(error)}" }
+            syncHealth.loginFailed(error)
+            launchSync(old)
+            return@withLock false
+        }
+        // Sin cancelación a medias: un cliente creado y no asignado quedaría abierto para siempre.
+        val attached = withContext(NonCancellable) {
+            if (!scope.isActive) {
+                closeClient(client)
+                return@withContext false
+            }
+            detachClientJobs()
+            closeClient(old)
+            val resumable = carriedBatchToken?.takeIf { storeMatchesSince(client) }
+            if (resumable != null) {
+                runCatching {
+                    client.di.get<AccountStore>().updateAccount { it?.copy(syncBatchToken = resumable) }
+                }.onFailure { log.w(TAG) { "No se pudo conservar el since: ${it.message}" } }
+            } else {
+                deleteSavedSyncToken()
+            }
+            matrixClient = client
+            storedUserId = client.userId.full
+            true
+        }
+        if (!attached) return@withLock false
+        markClientAttached(client, fresh = false)
+        attachClientObservers(client)
+        followedRoom?.let { room ->
+            followedRoom = null
+            followRoom(room)
+        }
+        true
     }
 
     /**
      * Logout
      */
-    suspend fun logout() {
+    suspend fun logout() = clientMutex.withLock {
         try {
             log.d { "Logging out from Matrix" }
 
             wantSync = false
             syncWatchdogJob?.cancel()
             syncWatchdogJob = null
-            syncConnectionJob?.cancel()
-            syncConnectionJob = null
+            detachClientJobs()
             stopHighlightCounts()
             // Si el server rechaza el logout (token caducado, sin red), la
             // limpieza local debe ocurrir igualmente.
             runCatching { kotlinx.coroutines.withTimeoutOrNull(3_000) { matrixClient?.logout() } }
                 .onFailure { log.w(TAG) { "Server logout fallo (continuando limpieza local): ${it.message}" } }
-            runCatching { matrixClient?.close() }
+            matrixClient?.let { closeClient(it) }
             matrixClient = null
             storedUserId = null
+            clientUsesBackofficeToken = false
+            recoveryAttempt = 0
+            recreationsSinceProgress = 0
+            pendingInviteJoins.value = emptySet()
+            rejectedHistoryTokens.clear()
+            syncHealth.update {
+                it.copy(hasClient = false, wantSync = false, syncState = null, loginState = null, userId = null, deviceId = null)
+            }
 
             _connectionState.value = MatrixConnectionState.Disconnected
             _rooms.value = emptyList()
@@ -1128,7 +1476,9 @@ class MatrixManager(
             spaceChildJobs.clear()
             _spaceChildren.value = emptyMap()
             historicalLoaded.clear()
-            oldestLoaded.clear()
+            previewLoaded.clear()
+            historyCursors.value = emptyMap()
+            latestPrevBatch.value = emptyMap()
             followJob?.cancel()
             followJob = null
             followedRoom = null
@@ -1250,6 +1600,7 @@ class MatrixManager(
         val client = matrixClient ?: return
 
         startHighlightCounts(client)
+        startSyncHealth(client)
 
         // Sincronizar salas silenciadas (push rules) al iniciar sesión
         scope.launch { refreshMutedRooms() }
@@ -1263,7 +1614,8 @@ class MatrixManager(
         }
 
         // Observar rooms - collectLatest + combine para reaccionar reactivamente a cada room flow
-        scope.launch {
+        roomsObserverJob?.cancel()
+        roomsObserverJob = scope.launch {
             try {
                 client.room.getAll().collectLatest { roomsMap ->
                     if (roomsMap.isEmpty()) {
@@ -1296,7 +1648,7 @@ class MatrixManager(
                                     if (isSpace) {
                                         observeSpaceChildren(roomId.full)
                                     } else {
-                                        loadHistoricalTimeline(roomId.full)
+                                        loadRoomPreview(roomId.full, it.unreadMessageCount.toInt())
                                     }
                                 }
 
@@ -1344,13 +1696,16 @@ class MatrixManager(
                         _rooms.value = roomsList.sortedByDescending { it.lastMessageTime ?: 0L }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log.e(TAG) { "Error observing rooms: ${e.message}" }
             }
         }
 
         // Observar mensajes y eventos de llamada via timeline
-        scope.launch {
+        timelineObserverJob?.cancel()
+        timelineObserverJob = scope.launch {
             try {
                 client.room.getTimelineEventsFromNowOn(
                     decryptionTimeout = 30.seconds
@@ -1425,14 +1780,183 @@ class MatrixManager(
                                 }
                             }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         log.w(TAG) { "Error processing timeline event: ${e.message}" }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log.e(TAG) { "Error observing messages: ${e.message}" }
             }
         }
+    }
+
+    /**
+     * Cada respuesta de `/sync` marca el sync como vivo y guarda el `prev_batch` de cada sala para paginar con
+     * tokens del servidor actual. El `next_batch` se guarda cuando Trixnity lo da por procesado (el siguiente
+     * arranque sincroniza desde ahí en vez de rehacer el sync inicial de todas las salas): guardado al llegar
+     * la respuesta, un cierre en mitad del proceso saltaba esa respuesta. Una sala con `timeline.limited` trae solo los
+     * últimos eventos y deja un hueco que el flujo en vivo no entrega (pasa tras suspender el equipo o un
+     * corte largo): para las salas ya cargadas en pantalla se rellena con [backfillLatest].
+     */
+    private fun startSyncHealth(client: MatrixClient) {
+        syncHealthUnsubscribe?.invoke()
+        syncHealthUnsubscribe = client.api.sync.subscribe(ClientEventEmitter.Priority.AFTER_DEFAULT) { syncEvents ->
+            if (matrixClient !== client) return@subscribe
+            syncHealth.syncResponded()
+            recoveryAttempt = 0
+            recreationsSinceProgress = 0
+            val joined = syncEvents.syncResponse.room?.join.orEmpty()
+            val prevBatches = joined.entries.mapNotNull { (roomId, room) ->
+                room.timeline?.previousBatch?.let { roomId.full to it }
+            }
+            if (prevBatches.isNotEmpty()) latestPrevBatch.update { it + prevBatches }
+            dropOwnOutdatedKeys(client)
+            val limitedRooms = joined.filterValues { it.timeline?.limited == true }.keys.map { it.full }
+            if (limitedRooms.isNotEmpty()) scheduleTimelineBackfill(limitedRooms, "limited sync")
+        }
+        scope.launch { dropOwnOutdatedKeys(client) }
+        syncTokenJob?.cancel()
+        syncTokenJob = scope.launch {
+            client.di.get<AccountStore>().getAccountAsFlow()
+                .mapNotNull { it?.syncBatchToken }
+                .distinctUntilChanged()
+                .collect { token -> if (matrixClient === client) saveSyncToken(client.userId.full, token) }
+        }
+    }
+
+    /**
+     * La subida de claves de este dispositivo se simula ([SkipMatrixKeyUpload]), así que el servidor nunca
+     * lo lista en `/keys/query` y Trixnity reintentaba cada 10 s para siempre «updated outdated keys did not
+     * contain our own device», con una transacción de escritura en cada intento. Sin E2EE en estas salas no
+     * hace falta seguir las claves propias.
+     */
+    private suspend fun dropOwnOutdatedKeys(client: MatrixClient) {
+        try {
+            val keyStore = client.di.get<KeyStore>()
+            if (client.userId in keyStore.getOutdatedKeys()) keyStore.updateOutdatedKeys { it - client.userId }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            log.w(TAG) { "No se pudieron soltar las claves propias pendientes: ${error.message}" }
+        }
+    }
+
+    private fun syncTokenPath() = "${matrixStoragePath()}/$SYNC_TOKEN_FILE".toPath()
+
+    /** El `since` solo vale junto a la base que lo produjo: no se guarda con almacén en memoria. */
+    private fun saveSyncToken(userId: String, token: String) {
+        if (!config.persistSyncToken || MatrixModuleFactory.lastStoreMode != "persistent") return
+        runCatching { FileSystem.SYSTEM.write(syncTokenPath()) { writeUtf8("${userId.lowercase()}\n$token") } }
+            .onFailure { log.w(TAG) { "No se pudo guardar el since: ${it.message}" } }
+    }
+
+    private fun readSavedSyncToken(userId: String): String? = runCatching {
+        val lines = FileSystem.SYSTEM.read(syncTokenPath()) { readUtf8() }.trim().split('\n', limit = 2)
+        lines.getOrNull(1)?.trim()?.takeIf { lines[0] == userId.lowercase() && it.isNotBlank() }
+    }.getOrNull()
+
+    private fun deleteSavedSyncToken() {
+        runCatching { FileSystem.SYSTEM.delete(syncTokenPath()) }
+    }
+
+    /** Arranque incremental desde el `since` guardado con esta misma base. */
+    private suspend fun seedSavedSyncToken(client: MatrixClient) {
+        if (!config.persistSyncToken || MatrixModuleFactory.lastStoreMode != "persistent") {
+            deleteSavedSyncToken()
+            return
+        }
+        val token = readSavedSyncToken(client.userId.full) ?: return
+        try {
+            // Un since sobre una base sin salas (vaciada por un cierre de sesión o por Trixnity tras un login
+            // fallido) traería solo las salas con novedades y el resto no aparecería nunca.
+            if (client.di.get<RoomStore>().getAll().first().isEmpty()) {
+                deleteSavedSyncToken()
+                log.w(TAG) { "Base sin salas: se descarta el since guardado y se hace el sync inicial" }
+                return
+            }
+            client.di.get<AccountStore>().updateAccount { it?.copy(syncBatchToken = token) }
+            log.d(TAG) { "Sync incremental desde el since guardado" }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            log.w(TAG) { "No se pudo reutilizar el since guardado: ${error.message}" }
+        }
+    }
+
+    /** Un `since` que el servidor rechaza se olvida: el siguiente intento hace el sync inicial. */
+    private fun dropRejectedSyncToken() {
+        deleteSavedSyncToken()
+        val client = matrixClient ?: return
+        scope.launch {
+            runCatching { client.di.get<AccountStore>().updateAccount { it?.copy(syncBatchToken = null) } }
+            log.w(TAG) { "El servidor rechazó el since; se rehace el sync inicial" }
+        }
+    }
+
+    private fun scheduleTimelineBackfill(roomIds: Collection<String>, reason: String) {
+        val client = matrixClient ?: return
+        scope.launch {
+            backfillMutex.withLock {
+                roomIds.forEach { roomId ->
+                    if (roomId !in historicalLoaded && roomId != followedRoom) return@forEach
+                    if (backfillJobs[roomId]?.isActive == true) return@forEach
+                    backfillJobs[roomId] = scope.launch {
+                        delay(BACKFILL_SETTLE_MS)
+                        try {
+                            backfillPermits.withPermit { backfillLatest(client, roomId) }
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            log.w(TAG) { "Relleno de $roomId ($reason) falló: ${error.message}" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Desde el último evento hacia atrás hasta enlazar con lo ya cargado (con tope), almacén y servidor. */
+    private suspend fun backfillLatest(client: MatrixClient, roomId: String) {
+        if (matrixClient !== client) return
+        historyLock(roomId).withLock {
+            val known = _messages.value[roomId].orEmpty().mapTo(HashSet()) { it.id }
+            val last = latestStoredEvent(client, roomId) ?: return@withLock
+            applyTimelineEvent(last)
+            if (last.eventId.full in known) return@withLock
+            val (_, added) = pageHistory(
+                client = client,
+                roomId = roomId,
+                start = HistoryCursor.Local(last),
+                wantedMessages = Int.MAX_VALUE,
+                maxEvents = BACKFILL_LIMIT,
+                stopAt = known,
+            )
+            syncHealth.update { it.copy(backfilledRooms = it.backfilledRooms + 1) }
+            log.d(TAG) { "Relleno de $roomId: +$added mensajes" }
+        }
+    }
+
+    /** Aplica un evento del almacén a la caché; true si era un mensaje nuevo (no una edición ni un borrado). */
+    private fun applyTimelineEvent(event: TimelineEvent): Boolean = when (val content = event.content?.getOrNull()) {
+        is RoomMessageEventContent -> {
+            processRoomMessageContent(
+                roomId = event.event.roomId.full,
+                eventId = event.event.id.full,
+                senderId = event.event.sender.full,
+                timestamp = event.event.originTimestamp,
+                content = content,
+            )
+            content.relatesTo !is RelatesTo.Replace
+        }
+        is RedactionEventContent -> {
+            removeMessage(event.event.roomId.full, content.redacts.full)
+            false
+        }
+        else -> false
     }
 
     // EventIds de eventos de llamada ya procesados, para no manejarlos dos veces
@@ -1908,15 +2432,23 @@ class MatrixManager(
     suspend fun getMediaBytesForEvent(roomId: String, eventId: String, maxSize: Long? = null): ByteArray? {
         val client = matrixClient ?: return null
         return try {
-            val ev = withTimeoutOrNull(10_000L) {
-                client.room.getTimelineEvent(RoomId(roomId), EventId(eventId))
-                    .filterNotNull()
-                    .first { it.content != null }
+            // Sin fetchTimeout, un evento que no está en el almacén lanzaba el relleno de huecos sin fin de
+            // Trixnity; los que llegaron por `/messages` se piden directamente al servidor.
+            val stored = withTimeoutOrNull(10_000L) {
+                client.room.getTimelineEvent(RoomId(roomId), EventId(eventId)) { fetchTimeout = Duration.ZERO }
+                    .first { it == null || it.content != null }
+            }
+            val eventContent = if (stored != null) {
+                stored.content?.getOrNull()
+            } else {
+                val event = withTimeoutOrNull(HISTORY_PAGE_TIMEOUT_MS) {
+                    client.api.room.getEvent(RoomId(roomId), EventId(eventId)).getOrNull()
+                }
+                event?.let { readableContent(client, it) }
             } ?: run {
                 log.w(TAG) { "getMediaBytesForEvent: evento $eventId no disponible" }
                 return null
             }
-            val eventContent = ev.content?.getOrNull()
             if (eventContent is RoomMessageEventContent.Unknown) {
                 val rawFile = eventContent.raw.objectField("file")?.let {
                     runCatching { json.decodeFromJsonElement(EncryptedFile.serializer(), it) }.getOrNull()
@@ -2072,57 +2604,40 @@ class MatrixManager(
         }
     }
 
-    private val historicalLoaded = mutableSetOf<String>()
+    // Salas con la historia cargada al abrirlas y salas con solo la vista previa del árbol.
+    private val historicalLoaded = MatrixIdSet()
+    private val previewLoaded = MatrixIdSet()
+    private val previewPermits = Semaphore(2)
 
-    // Evento más antiguo cargado por sala, para paginar hacia atrás (scroll back).
-    private val oldestLoaded = mutableMapOf<String, net.folivo.trixnity.client.store.TimelineEvent>()
-
-    /**
-     * Carga los últimos N eventos persistidos del store de Trixnity para una
-     * room y los inyecta en `_messages` vía `upsertTextMessage`. Esto permite
-     * que al re-loguear o al entrar a una room por primera vez en la sesión
-     * el usuario vea sus propios mensajes anteriores y los recibidos antes
-     * de subscribirse al sync.
-     */
-    /**
-     * Devuelve el evento ANTERIOR a [current], rellenando el hueco (gap) desde el
-     * servidor si hace falta. `getPreviousTimelineEvent` por sí solo NO rellena
-     * gaps de forma fiable en Trixnity 4.22 (devuelve null aunque haya historial
-     * en el servidor), por eso forzamos `fillTimelineGaps` cuando hay
-     * `previousEventId`/`hasGapBefore` pero el store local no tiene el anterior.
-     * Devuelve null solo cuando se llegó al inicio real de la sala.
-     */
-    private suspend fun previousEventFilling(
-        rid: RoomId,
-        current: net.folivo.trixnity.client.store.TimelineEvent,
-        batchSize: Long = 30L,
-    ): net.folivo.trixnity.client.store.TimelineEvent? {
-        val client = matrixClient ?: return null
-        // 1º intento (rápido, store local + fetch corto).
-        var prev = client.room.getPreviousTimelineEvent(current) { fetchTimeout = 5.seconds }
-            ?.let { awaitDecryptedTimelineEvent(it) }
-        if (prev != null) return prev
-        // Hay hueco: si el server conoce un anterior (previousEventId) o el evento
-        // marca gap-before, rellenar desde el servidor y reintentar.
-        val needsFill = current.previousEventId != null || current.gap?.hasGapBefore == true
-        if (!needsFill) return null // inicio real de la sala
-        runCatching { client.room.fillTimelineGaps(rid, current.eventId, batchSize) }
-            .onFailure { log.w(TAG) { "fillTimelineGaps(${rid.full}) fallo: ${it.message}" } }
-        // CRÍTICO: fillTimelineGaps actualiza el TimelineEvent EN EL STORE —
-        // al evento que era el más antiguo le asigna su nuevo previousEventId.
-        // Pero `current` es una copia inmutable tomada ANTES del fill, con
-        // previousEventId=null, y getPreviousTimelineEvent(event) lee el
-        // previousEventId DEL OBJETO QUE LE PASAS (no del store). Con la copia
-        // vieja devolvía null aunque el fill sí hubiera traído más historial:
-        // la paginación moría en los ~10 eventos del sync inicial y las salas
-        // con historial real se veían vacías ("no se ven los mensajes viejos").
-        val refreshed = withTimeoutOrNull(5_000L) {
-            client.room.getTimelineEvent(rid, current.eventId).firstOrNull()
-        } ?: current
-        prev = client.room.getPreviousTimelineEvent(refreshed) { fetchTimeout = 10.seconds }
-            ?.let { awaitDecryptedTimelineEvent(it) }
-        return prev
+    /** Dónde sigue la historia de una sala hacia atrás: en el almacén local, en el servidor o en su inicio. */
+    private sealed interface HistoryCursor {
+        data class Local(val event: TimelineEvent) : HistoryCursor
+        data class Remote(val token: String) : HistoryCursor
+        data object Start : HistoryCursor
     }
+
+    private sealed interface HistoryPage {
+        data class Loaded(val events: List<ClientEvent.RoomEvent<*>>, val end: String?) : HistoryPage
+        data object InvalidToken : HistoryPage
+        data object Unavailable : HistoryPage
+        data object Failed : HistoryPage
+    }
+
+    private val historyCursors = MutableStateFlow<Map<String, HistoryCursor>>(emptyMap())
+
+    /** `prev_batch` del último sync de cada sala: un token recién emitido por el servidor actual. */
+    private val latestPrevBatch = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    /**
+     * Tokens de historia que el servidor rechazó en esta sesión. No se borran del almacén: sin hueco, la
+     * sala que no tuvo sync en la sesión siguiente se daba por empezada en ese evento y lo anterior no se veía.
+     */
+    private val rejectedHistoryTokens = MatrixIdSet()
+    private val historyLocksGuard = Mutex()
+    private val historyLocks = mutableMapOf<String, Mutex>()
+
+    private suspend fun historyLock(roomId: String): Mutex =
+        historyLocksGuard.withLock { historyLocks.getOrPut(roomId) { Mutex() } }
 
     /**
      * Espera a que un TimelineEvent quede resuelto (contenido no nulo) antes de
@@ -2137,10 +2652,10 @@ class MatrixManager(
      * emisión (con límite de tiempo) en vez de cortar en la primera.
      */
     private suspend fun awaitDecryptedTimelineEvent(
-        flow: Flow<net.folivo.trixnity.client.store.TimelineEvent?>,
+        flow: Flow<TimelineEvent?>,
         timeout: Duration = 8.seconds,
-    ): net.folivo.trixnity.client.store.TimelineEvent? {
-        var latest: net.folivo.trixnity.client.store.TimelineEvent? = null
+    ): TimelineEvent? {
+        var latest: TimelineEvent? = null
         withTimeoutOrNull(timeout) {
             flow.firstOrNull { tev ->
                 latest = tev
@@ -2150,55 +2665,230 @@ class MatrixManager(
         return latest
     }
 
+    /**
+     * Último evento de la sala en el almacén, sin ir al servidor. Con `fetchTimeout` por defecto (infinito)
+     * Trixnity rellena huecos con `fillTimelineGaps`, que reintenta sin fin en su propio ámbito: con un
+     * token que el servidor rechaza («Invalid `from` token») cada llamada dejaba un bucle vivo para siempre,
+     * y cientos de ellos agotaban el pool de lectura de SQLite.
+     */
+    private suspend fun latestStoredEvent(client: MatrixClient, roomId: String): TimelineEvent? {
+        val flow = withTimeoutOrNull(5_000L) {
+            client.room.getLastTimelineEvent(RoomId(roomId)) { fetchTimeout = Duration.ZERO }.first()
+        } ?: return null
+        return awaitDecryptedTimelineEvent(flow)
+    }
+
+    private suspend fun storedPrevious(client: MatrixClient, event: TimelineEvent): TimelineEvent? {
+        val flow = client.room.getPreviousTimelineEvent(event) { fetchTimeout = Duration.ZERO } ?: return null
+        return awaitDecryptedTimelineEvent(flow)
+    }
+
+    private fun remoteCursorBefore(roomId: String, event: TimelineEvent): HistoryCursor {
+        event.gap?.batchBefore?.takeIf { it !in rejectedHistoryTokens }?.let { return HistoryCursor.Remote(it) }
+        if (event.event.content is CreateEventContent) return HistoryCursor.Start
+        return latestPrevBatch.value[roomId]?.takeIf { it !in rejectedHistoryTokens }?.let { HistoryCursor.Remote(it) }
+            ?: HistoryCursor.Start
+    }
+
+    /** Una página de `/messages` hacia atrás, un solo intento: los reintentos los decide quien la pide. */
+    private suspend fun fetchHistoryPage(client: MatrixClient, roomId: String, token: String): HistoryPage {
+        val result = withTimeoutOrNull(HISTORY_PAGE_TIMEOUT_MS) {
+            client.api.room.getEvents(
+                roomId = RoomId(roomId),
+                from = token,
+                dir = GetEvents.Direction.BACKWARDS,
+                limit = HISTORY_PAGE_SIZE,
+            )
+        } ?: return HistoryPage.Failed
+        val response = result.getOrElse { error ->
+            if (error is CancellationException) throw error
+            return when ((error as? MatrixServerException)?.statusCode?.value) {
+                400 -> HistoryPage.InvalidToken
+                403, 404 -> HistoryPage.Unavailable
+                else -> HistoryPage.Failed
+            }
+        }
+        val chunk = response.chunk.orEmpty()
+        return HistoryPage.Loaded(chunk, response.end?.takeIf { chunk.isNotEmpty() && it != token })
+    }
+
+    /**
+     * Recorre la historia hacia atrás desde [start]: primero el almacén local y, en un hueco, `/messages` con
+     * su token. Un token rechazado se aparta ([rejectedHistoryTokens]) y se prueba una vez el `prev_batch` del
+     * último sync; un fallo de red deja el cursor donde estaba para reintentarlo después. Para al juntar
+     * [wantedMessages] mensajes, al recorrer [maxEvents] eventos o al llegar a un evento de [stopAt].
+     */
+    private suspend fun pageHistory(
+        client: MatrixClient,
+        roomId: String,
+        start: HistoryCursor,
+        wantedMessages: Int,
+        maxEvents: Int,
+        stopAt: Set<String> = emptySet(),
+    ): Pair<HistoryCursor, Int> {
+        var cursor = start
+        var triedFreshToken = false
+        var added = 0
+        var seen = 0
+        val pendingEdits = mutableMapOf<String, Pair<String, String?>>()
+        loop@ while (added < wantedMessages && seen < maxEvents && matrixClient === client) {
+            when (val current = cursor) {
+                HistoryCursor.Start -> break@loop
+                is HistoryCursor.Local -> {
+                    val previous = storedPrevious(client, current.event)
+                    if (previous == null) {
+                        cursor = remoteCursorBefore(roomId, current.event)
+                        continue@loop
+                    }
+                    seen++
+                    if (applyTimelineEvent(previous)) added++
+                    cursor = HistoryCursor.Local(previous)
+                    if (previous.eventId.full in stopAt) break@loop
+                }
+                is HistoryCursor.Remote -> when (val page = fetchHistoryPage(client, roomId, current.token)) {
+                    is HistoryPage.Loaded -> {
+                        seen += page.events.size
+                        added += applyRemoteEvents(client, roomId, page.events, pendingEdits)
+                        cursor = page.end?.let { HistoryCursor.Remote(it) } ?: HistoryCursor.Start
+                        if (page.events.any { it.id.full in stopAt }) break@loop
+                    }
+                    HistoryPage.InvalidToken -> {
+                        log.w(TAG) { "El servidor rechazó un token de historia de $roomId; se sigue sin él" }
+                        rejectedHistoryTokens.add(current.token)
+                        val fresh = latestPrevBatch.value[roomId]?.takeIf { it !in rejectedHistoryTokens }
+                        cursor = if (!triedFreshToken && fresh != null) {
+                            triedFreshToken = true
+                            HistoryCursor.Remote(fresh)
+                        } else {
+                            HistoryCursor.Start
+                        }
+                    }
+                    HistoryPage.Unavailable -> cursor = HistoryCursor.Start
+                    HistoryPage.Failed -> break@loop
+                }
+            }
+        }
+        val cached = _messages.value[roomId].orEmpty().mapTo(HashSet()) { it.id }
+        pendingEdits.forEach { (target, edit) ->
+            if (target in cached) applyEdit(roomId, target, edit.first, edit.second)
+        }
+        return cursor to added
+    }
+
+    /**
+     * Eventos de `/messages` (del más nuevo al más viejo) a la caché. Una edición que llega antes que su
+     * original se guarda en [pendingEdits] y gana la más nueva; se aplica al final de la paginación.
+     */
+    private suspend fun applyRemoteEvents(
+        client: MatrixClient,
+        roomId: String,
+        events: List<ClientEvent.RoomEvent<*>>,
+        pendingEdits: MutableMap<String, Pair<String, String?>>,
+    ): Int {
+        val contents = readableContents(client, events)
+        var messages = 0
+        events.forEachIndexed { index, event ->
+            when (val content = contents[index]) {
+                is RoomMessageEventContent -> {
+                    val relation = content.relatesTo
+                    if (relation is RelatesTo.Replace) {
+                        val newContent = relation.newContent as? RoomMessageEventContent
+                        val body = newContent?.body ?: content.body.removePrefix("* ")
+                        val html = (newContent as? RoomMessageEventContent.TextBased)?.formattedBody
+                            ?: (content as? RoomMessageEventContent.TextBased)?.formattedBody
+                        if (relation.eventId.full !in pendingEdits) pendingEdits[relation.eventId.full] = body to html
+                    } else {
+                        processRoomMessageContent(
+                            roomId = roomId,
+                            eventId = event.id.full,
+                            senderId = event.sender.full,
+                            timestamp = event.originTimestamp,
+                            content = content,
+                        )
+                        messages++
+                    }
+                }
+                is RedactionEventContent -> removeMessage(roomId, content.redacts.full)
+                else -> Unit
+            }
+        }
+        return messages
+    }
+
     @OptIn(kotlin.time.ExperimentalTime::class)
-    private fun loadHistoricalTimeline(roomId: String, limit: Int = 80) {
+    private fun loadHistoricalTimeline(roomId: String, limit: Int = HISTORY_OPEN_EVENTS) {
         if (!historicalLoaded.add(roomId)) return
-        val client = matrixClient ?: return
+        val client = matrixClient ?: run {
+            historicalLoaded.remove(roomId)
+            return
+        }
         scope.launch {
             try {
-                val rid = RoomId(roomId)
-                // CRÍTICO: pasar fetchTimeout/fetchSize → si el store local no tiene
-                // timeline (recién joineado / sync parcial), Trixnity lo trae del
-                // servidor. Sin esto la sala se quedaba vacía ("se sincroniza al abrir").
-                val last = client.room.getLastTimelineEvent(rid) {
-                    fetchTimeout = 10.seconds
-                    fetchSize = limit.toLong()
+                historyLock(roomId).withLock {
+                    val last = latestStoredEvent(client, roomId)
+                    val start = when {
+                        last != null -> {
+                            applyTimelineEvent(last)
+                            HistoryCursor.Local(last)
+                        }
+                        else -> latestPrevBatch.value[roomId]?.let { HistoryCursor.Remote(it) }
+                    }
+                    if (start == null) {
+                        // El timeline aún no está disponible (sync en curso). Liberar el
+                        // gate para reintentar la próxima vez que se abra la sala.
+                        historicalLoaded.remove(roomId)
+                        return@withLock
+                    }
+                    val (cursor, added) = pageHistory(client, roomId, start, HISTORY_OPEN_MESSAGES, limit)
+                    historyCursors.update { it + (roomId to cursor) }
+                    log.d(TAG) { "Historical timeline loaded for $roomId: +$added mensajes" }
                 }
-                    .firstOrNull()
-                    ?.let { awaitDecryptedTimelineEvent(it) }
-                if (last == null) {
-                    // El timeline aún no está disponible (sync en curso). Liberar el
-                    // gate para reintentar la próxima vez que se abra la sala.
-                    historicalLoaded.remove(roomId)
-                    return@launch
-                }
-
-                val history = mutableListOf(last)
-                var current: net.folivo.trixnity.client.store.TimelineEvent? = last
-                while (history.size < limit) {
-                    val prev = current?.let { previousEventFilling(rid, it) } ?: break
-                    history.add(prev)
-                    current = prev
-                }
-                // Guardar el más antiguo para poder paginar hacia atrás.
-                current?.let { oldestLoaded[roomId] = it }
-                // Procesar del más antiguo al más reciente
-                history.reversed().forEach { tev ->
-                    val content = tev.content?.getOrNull() as? RoomMessageEventContent
-                        ?: return@forEach
-                    processRoomMessageContent(
-                        roomId = tev.event.roomId.full,
-                        eventId = tev.event.id.full,
-                        senderId = tev.event.sender.full,
-                        timestamp = tev.event.originTimestamp,
-                        content = content,
-                    )
-                }
-                log.d(TAG) { "Historical timeline loaded for $roomId: ${history.size} events" }
+            } catch (e: CancellationException) {
+                historicalLoaded.remove(roomId)
+                throw e
             } catch (e: Exception) {
                 log.w(TAG) { "loadHistoricalTimeline($roomId) failed: ${e.message}" }
                 // Permitir reintentar más tarde
                 historicalLoaded.remove(roomId)
+            }
+        }
+    }
+
+    /**
+     * Última réplica de la sala para el árbol, solo desde el almacén y de dos en dos: con cientos de salas,
+     * cargar la historia completa de todas al arrancar competía con el primer sync por las conexiones de
+     * SQLite. La historia completa se carga al abrir la sala.
+     */
+    private fun loadRoomPreview(roomId: String, unread: Int) {
+        if (roomId in historicalLoaded || !previewLoaded.add(roomId)) return
+        val client = matrixClient ?: run {
+            previewLoaded.remove(roomId)
+            return
+        }
+        scope.launch {
+            try {
+                previewPermits.withPermit {
+                    val last = latestStoredEvent(client, roomId)
+                    if (last == null) {
+                        previewLoaded.remove(roomId)
+                        return@withPermit
+                    }
+                    val wanted = unread.coerceIn(1, PREVIEW_MAX_EVENTS)
+                    var current = last
+                    var found = if (applyTimelineEvent(last)) 1 else 0
+                    var hops = 0
+                    while (found < wanted && hops < PREVIEW_MAX_EVENTS) {
+                        hops++
+                        current = storedPrevious(client, current) ?: break
+                        if (applyTimelineEvent(current)) found++
+                    }
+                }
+            } catch (e: CancellationException) {
+                previewLoaded.remove(roomId)
+                throw e
+            } catch (e: Exception) {
+                log.w(TAG) { "Vista previa de $roomId falló: ${e.message}" }
+                previewLoaded.remove(roomId)
             }
         }
     }
@@ -2242,7 +2932,7 @@ class MatrixManager(
         followJob?.cancel()
         followJob = scope.launch {
             try {
-                client.room.getLastTimelineEvent(RoomId(roomId))
+                client.room.getLastTimelineEvent(RoomId(roomId)) { fetchTimeout = Duration.ZERO }
                     .flatMapLatest { inner -> inner ?: flowOf(null) }
                     .collect { tev ->
                         val ev = tev ?: return@collect
@@ -2261,6 +2951,8 @@ class MatrixManager(
                             else -> { }
                         }
                     }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log.w(TAG) { "followRoom($roomId) failed: ${e.message}" }
             }
@@ -2268,51 +2960,26 @@ class MatrixManager(
     }
 
     /**
-     * Pagina hacia atrás: carga [count] mensajes MÁS ANTIGUOS que el más viejo ya
-     * cargado en la sala (rellenando gaps desde el servidor si hace falta).
-     * Devuelve cuántos mensajes nuevos se añadieron (0 = se llegó al inicio de la sala).
+     * Pagina hacia atrás: carga [count] mensajes MÁS ANTIGUOS que el más viejo ya cargado en la sala,
+     * siguiendo el almacén y, en sus huecos, `/messages`. Devuelve cuántos mensajes se añadieron
+     * (0 = inicio de la sala o servidor no disponible ahora).
      */
-    @OptIn(kotlin.time.ExperimentalTime::class)
     suspend fun loadOlderMessages(roomId: String, count: Int = 30): Int {
         val client = matrixClient ?: return 0
-        // Si aún no hay punto de partida, asegurar la carga inicial primero.
-        var start = oldestLoaded[roomId]
-        if (start == null) {
+        if (roomId !in historyCursors.value) {
             loadHistoricalTimeline(roomId)
-            // Esperar brevemente a que se fije el punto más antiguo.
-            repeat(20) {
-                start = oldestLoaded[roomId]
-                if (start != null) return@repeat
-                kotlinx.coroutines.delay(150)
-            }
-            start = oldestLoaded[roomId] ?: return 0
+            withTimeoutOrNull(HISTORY_START_WAIT_MS) { historyCursors.first { roomId in it } }
         }
         return try {
-            val rid = RoomId(roomId)
-            var current = start
-            var added = 0
-            // Tope de saltos: cada 'prev' puede ser un evento de estado (no-mensaje);
-            // recorremos hasta 'count*4' eventos para juntar 'count' mensajes reales.
-            var hops = 0
-            while (added < count && hops < count * 4) {
-                hops++
-                val prev = current?.let { previousEventFilling(rid, it) } ?: break
-                current = prev
-                val content = prev.content?.getOrNull() as? RoomMessageEventContent
-                if (content != null) {
-                    processRoomMessageContent(
-                        roomId = prev.event.roomId.full,
-                        eventId = prev.event.id.full,
-                        senderId = prev.event.sender.full,
-                        timestamp = prev.event.originTimestamp,
-                        content = content,
-                    )
-                    added++
-                }
+            historyLock(roomId).withLock {
+                val start = historyCursors.value[roomId] ?: return@withLock 0
+                val (cursor, added) = pageHistory(client, roomId, start, count, count * 4)
+                historyCursors.update { it + (roomId to cursor) }
+                log.d(TAG) { "loadOlderMessages($roomId): +$added (count target=$count)" }
+                added
             }
-            current?.let { oldestLoaded[roomId] = it }
-            log.d(TAG) { "loadOlderMessages($roomId): +$added (count target=$count)" }
-            added
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             log.w(TAG) { "loadOlderMessages($roomId) failed: ${e.message}" }
             0
@@ -2369,28 +3036,47 @@ class MatrixManager(
     // Cache para evitar auto-join repetido del mismo room (la observación de
     // rooms re-emite múltiples veces y no queremos lanzar joinRoom cada vez).
     private val autoJoinAttempted = mutableSetOf<String>()
+    private val pendingInviteJoins = MutableStateFlow<Set<String>>(emptySet())
 
     /**
-     * Auto-acepta una invitación a sala. Se llama desde el observer cuando
-     * detectamos un room con membership=INVITE. Es idempotente — si ya
-     * intentamos joinear esta sala antes en esta sesión, no se reintenta.
-     *
-     * Hace que el envío de mensajes funcione sin que el usuario tenga que
-     * aceptar manualmente la invitación (UX tipo Element para DMs).
+     * Auto-acepta una invitación a sala, como la consola web con cada sala nueva de BackOffice (todas
+     * son solo por invitación). Se llama desde el observer cuando detectamos un room con
+     * membership=INVITE; un fallo se reintenta con espera creciente y, agotados los intentos, la próxima
+     * emisión de la sala lo vuelve a probar. Desde el 12-11 el servidor sienta a la persona con un join
+     * de admin: como la web (`accept-invite.ts`, `418fc9c`), se esperan [AUTO_JOIN_GRACE_MS] y solo se
+     * acepta si la sala sigue siendo una invitación, para no hacer cola detrás de ese join.
      */
     private fun autoJoinInvitedRoom(roomId: String) {
         if (!autoJoinAttempted.add(roomId)) return
         val client = matrixClient ?: return
+        pendingInviteJoins.update { it + roomId }
         scope.launch {
-            try {
-                log.d(TAG) { "Auto-joining invited room: $roomId" }
-                client.api.room.joinRoom(RoomId(roomId)).getOrThrow()
-                log.d(TAG) { "Auto-join success: $roomId" }
-            } catch (e: Exception) {
-                log.w(TAG) { "Auto-join failed for $roomId: ${e.message}" }
-                // Permitir reintentar en una próxima emisión
-                autoJoinAttempted.remove(roomId)
+            var attempt = 0
+            delay(AUTO_JOIN_GRACE_MS)
+            while (isActive && matrixClient === client) {
+                attempt++
+                try {
+                    val membership = client.room.getById(RoomId(roomId)).firstOrNull()?.membership
+                    if (membership != Membership.INVITE) {
+                        log.d(TAG) { "Invitación ya resuelta ($membership): $roomId" }
+                        pendingInviteJoins.update { it - roomId }
+                        return@launch
+                    }
+                    log.d(TAG) { "Auto-joining invited room: $roomId (#$attempt)" }
+                    client.api.room.joinRoom(RoomId(roomId)).getOrThrow()
+                    log.d(TAG) { "Auto-join success: $roomId" }
+                    pendingInviteJoins.update { it - roomId }
+                    return@launch
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.w(TAG) { "Auto-join failed for $roomId (#$attempt): ${e.message}" }
+                    if (attempt >= AUTO_JOIN_ATTEMPTS) break
+                    delay(AUTO_JOIN_RETRY_MS * attempt)
+                }
             }
+            pendingInviteJoins.update { it - roomId }
+            autoJoinAttempted.remove(roomId)
         }
     }
 
@@ -3605,8 +4291,10 @@ class MatrixManager(
     }
 
     suspend fun dispose() {
+        MatrixRuntime.detach(this)
+        wantSync = false
         scope.cancel()
-        try { matrixClient?.close() }
+        try { matrixClient?.let { closeClient(it) } }
         finally {
             webRtcManager.closePeerConnection()
             matrixClient = null

@@ -156,6 +156,7 @@ class DesktopAudioController(
                 audioDeviceModule = null
             }
         }
+        DesktopAudioRouting.release(this)
         coroutineScope.cancel()
     }
 
@@ -316,13 +317,14 @@ class DesktopAudioController(
 
     /** Devuelve `false` solo si el ADM rechazó el dispositivo. */
     private fun syncInput(trigger: String): Boolean = synchronized(routeLock) {
+        if (disposed) return@synchronized false
         val current = inputs
         val decision = AudioRouteResolver.resolve(preferredInputId, current.toCandidates(), inputPinned, activeInputId)
         when (decision) {
             is RouteDecision.FollowSystem -> {
                 activeInputId = null
                 activeInputIndex = -1
-                DesktopAudioRouting.selectedInputName = null
+                DesktopAudioRouting.setInput(this, null)
                 refreshCurrentFlags()
                 logInputRoute(
                     "capture follows system default ${DesktopAudioLog.describe(decision.systemDefault?.name, decision.systemDefault?.id)}" +
@@ -355,7 +357,7 @@ class DesktopAudioController(
             activeInputId = device.descriptor
             activeInputIndex = index
         }
-        DesktopAudioRouting.selectedInputName = native?.name
+        DesktopAudioRouting.setInput(this, native?.name)
         refreshCurrentFlags()
         logInputRoute(
             "capture device ${DesktopAudioLog.describe(device.name, device.descriptor)} index=$index" +
@@ -366,13 +368,14 @@ class DesktopAudioController(
     }
 
     private fun syncOutput(trigger: String): Boolean = synchronized(routeLock) {
+        if (disposed) return@synchronized false
         val current = outputs
         val decision = AudioRouteResolver.resolve(preferredOutputId, current.toCandidates(), outputPinned, activeOutputId)
         when (decision) {
             is RouteDecision.FollowSystem -> {
                 activeOutputId = null
                 activeOutputIndex = -1
-                DesktopAudioRouting.selectedOutputName = null
+                DesktopAudioRouting.setOutput(this, null)
                 refreshCurrentFlags()
                 logOutputRoute(
                     "playout follows system default ${DesktopAudioLog.describe(decision.systemDefault?.name, decision.systemDefault?.id)}" +
@@ -405,7 +408,7 @@ class DesktopAudioController(
             activeOutputId = device.descriptor
             activeOutputIndex = index
         }
-        DesktopAudioRouting.selectedOutputName = native?.name
+        DesktopAudioRouting.setOutput(this, native?.name)
         refreshCurrentFlags()
         logOutputRoute(
             "playout device ${DesktopAudioLog.describe(device.name, device.descriptor)} index=$index" +
@@ -552,7 +555,8 @@ class DesktopAudioController(
         return true
     }
 
-    private fun scanDevices() {
+    /** Bajo [routeLock], como [dispose]: nunca se enumera un ADM que se está liberando. */
+    private fun scanDevices() = synchronized(routeLock) {
         val adm = audioDeviceModule
         val defaultIn = DesktopAudioDevices.defaultCaptureDevice()
         val defaultOut = DesktopAudioDevices.defaultRenderDevice()
@@ -588,10 +592,15 @@ class DesktopAudioController(
 
     private fun toAudioDevice(device: RtcAudioDevice, isOutput: Boolean, isDefault: Boolean): AudioDevice {
         val name = device.name.orEmpty()
-        val type = if (isOutput) detectOutputDeviceType(name) else detectInputDeviceType(name)
+        val descriptor = DesktopAudioDevices.idOf(device)
+        val type = if (isOutput) {
+            DesktopAudioDeviceTypes.output(name, descriptor)
+        } else {
+            DesktopAudioDeviceTypes.input(name, descriptor)
+        }
         return AudioDevice(
             name = name,
-            descriptor = DesktopAudioDevices.idOf(device),
+            descriptor = descriptor,
             nativeDevice = device,
             isOutput = isOutput,
             audioUnit = AudioUnit(
@@ -642,28 +651,6 @@ class DesktopAudioController(
         latency = 20
     )
 
-    private fun detectInputDeviceType(name: String): AudioUnitTypes {
-        val lowerName = name.lowercase()
-        return when {
-            lowerName.contains("bluetooth") -> AudioUnitTypes.BLUETOOTH
-            lowerName.contains("headset") || lowerName.contains("headphone") -> AudioUnitTypes.HEADSET
-            lowerName.contains("usb") -> AudioUnitTypes.USB
-            else -> AudioUnitTypes.MICROPHONE
-        }
-    }
-
-    private fun detectOutputDeviceType(name: String): AudioUnitTypes {
-        val lowerName = name.lowercase()
-        return when {
-            lowerName.contains("bluetooth") -> AudioUnitTypes.BLUETOOTH
-            lowerName.contains("headset") -> AudioUnitTypes.HEADSET
-            lowerName.contains("headphone") || lowerName.contains("auricular") -> AudioUnitTypes.HEADPHONES
-            lowerName.contains("hdmi") || lowerName.contains("displayport") -> AudioUnitTypes.HDMI
-            lowerName.contains("usb") -> AudioUnitTypes.USB
-            else -> AudioUnitTypes.SPEAKER
-        }
-    }
-
     // ==================== DIAGNOSTICS ====================
 
     fun diagnose(): String {
@@ -682,4 +669,37 @@ class DesktopAudioController(
             outs.forEach { appendLine("  - ${it.name} (${it.audioUnit.type}) current=${it.audioUnit.isCurrent}") }
         }
     }
+}
+
+/**
+ * Tipo de un dispositivo por su nombre y su descriptor. PulseAudio y PipeWire describen los
+ * Bluetooth por el modelo («WH-1000XM4»), sin la palabra «bluetooth»; su descriptor sí lleva
+ * `bluez_`. En Windows el perfil manos libres se anuncia como «Hands-Free».
+ */
+internal object DesktopAudioDeviceTypes {
+    fun input(name: String, descriptor: String): AudioUnitTypes {
+        val lowerName = name.lowercase()
+        return when {
+            isBluetooth(lowerName, descriptor) -> AudioUnitTypes.BLUETOOTH
+            lowerName.contains("headset") || lowerName.contains("headphone") -> AudioUnitTypes.HEADSET
+            lowerName.contains("usb") -> AudioUnitTypes.USB
+            else -> AudioUnitTypes.MICROPHONE
+        }
+    }
+
+    fun output(name: String, descriptor: String): AudioUnitTypes {
+        val lowerName = name.lowercase()
+        return when {
+            isBluetooth(lowerName, descriptor) -> AudioUnitTypes.BLUETOOTH
+            lowerName.contains("headset") -> AudioUnitTypes.HEADSET
+            lowerName.contains("headphone") || lowerName.contains("auricular") -> AudioUnitTypes.HEADPHONES
+            lowerName.contains("hdmi") || lowerName.contains("displayport") -> AudioUnitTypes.HDMI
+            lowerName.contains("usb") -> AudioUnitTypes.USB
+            else -> AudioUnitTypes.SPEAKER
+        }
+    }
+
+    private fun isBluetooth(lowerName: String, descriptor: String): Boolean =
+        lowerName.contains("bluetooth") || lowerName.contains("hands-free") ||
+            descriptor.lowercase().contains("bluez")
 }

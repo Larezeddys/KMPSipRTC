@@ -14,6 +14,7 @@ import dev.onvoid.webrtc.media.audio.AudioDevice as RtcAudioDevice
 class DesktopMicrophoneLevelMeter {
     private val lock = Any()
     private var module: AudioDeviceModule? = null
+    private var moduleId = 0
 
     /**
      * Abre la captura en [deviceId] (id estable o nombre; `null` o el predeterminado = el del sistema).
@@ -37,7 +38,7 @@ class DesktopMicrophoneLevelMeter {
                 adm.initRecording()
                 adm.startRecording()
                 module = adm
-                DesktopAudioLifecycle.moduleCreated("meter")
+                moduleId = DesktopAudioLifecycle.moduleCreated("meter")
                 DesktopAudioLog.info(
                     "microphone test started on " +
                         (chosen?.let { DesktopAudioLog.describe(it.name, DesktopAudioDevices.idOf(it)) }
@@ -62,7 +63,7 @@ class DesktopMicrophoneLevelMeter {
         module = null
         runCatching { adm.stopRecording() }
         runCatching { adm.dispose() }
-        DesktopAudioLifecycle.moduleDisposed("meter")
+        DesktopAudioLifecycle.moduleDisposed("meter", moduleId)
         DesktopAudioLifecycle.snapshot("mic-test-stop")
     }
 

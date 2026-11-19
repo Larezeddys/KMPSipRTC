@@ -337,7 +337,10 @@ class KmpSipRtc private constructor() {
                             outgoingRingtoneUri = config.outgoingRingtoneUri,
                             pushProduction = config.pushProduction,
                             apnsPushParam = config.apnsPushParam,
-                            callWaitingEnabled = config.callWaitingEnabled
+                            callWaitingEnabled = config.callWaitingEnabled,
+                            registerPacingEnabled = config.registerPacingEnabled,
+                            onlyRequestedAccounts = config.onlyRequestedAccounts,
+                            callMediaOnDemand = config.callMediaOnDemand,
                         )
                     )
 

@@ -51,13 +51,22 @@ object LocalTrackIds {
     const val INJECTION = "injection0"
 }
 
+/**
+ * @param owner quién usa el módulo de audio en el log `[AudioLifecycle]` (llamada, publicador o
+ *   suscriptor de la conferencia).
+ * @param sendsAudio `false` para una conexión que solo recibe (suscriptor de LiveKit): sin fuente de
+ *   micrófono, la factoría nunca abre la captura.
+ */
 class DesktopPeerConnectionController(
     private val onIceCandidate: (String, String, Int) -> Unit,
     private val onConnectionStateChange: (WebRtcConnectionState) -> Unit,
-    private val onRemoteAudioTrack: () -> Unit
+    private val onRemoteAudioTrack: () -> Unit,
+    private val owner: String = "call",
+    private val sendsAudio: Boolean = true,
 ) {
     private val TAG = "DesktopPeerConnectionController"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var moduleId = 0
 
     // WebRTC components
     private var peerConnectionFactory: PeerConnectionFactory? = null
@@ -198,7 +207,7 @@ class DesktopPeerConnectionController(
             val adm = AudioDeviceModule(audioLayer)
             audioDeviceModule = adm
             peerConnectionFactory = PeerConnectionFactory(adm, null)
-            DesktopAudioLifecycle.moduleCreated("peer")
+            moduleId = DesktopAudioLifecycle.moduleCreated(owner, " layer=$audioLayer sendsAudio=$sendsAudio")
 
             log.d(TAG) { "✅ PeerConnectionController initialized (audioLayer=$audioLayer)" }
             DesktopAudioLog.info("WebRTC audio module created (audioLayer=$audioLayer, os=${System.getProperty("os.name")})")
@@ -255,7 +264,11 @@ class DesktopPeerConnectionController(
                 createPeerConnectionObserver()
             )
 
-            addLocalAudioTrack()
+            if (sendsAudio) {
+                addLocalAudioTrack()
+            } else {
+                DesktopAudioLifecycle.microphone(moduleId, owner, "not opened (receive-only)")
+            }
 
             log.d(TAG) { "✅ New PeerConnection created" }
         } catch (e: Exception) {
@@ -382,6 +395,7 @@ class DesktopPeerConnectionController(
 
             val audioSource = factory.createAudioSource(audioOptions)
             localAudioSource = audioSource
+            DesktopAudioLifecycle.microphone(moduleId, owner, "source created (capture opens)")
             localAudioTrack = factory.createAudioTrack(LocalTrackIds.AUDIO, audioSource)
             // Un MediaStreamTrack nace HABILITADO. Si ya se pidio silencio antes de que existiera
             // -que es lo normal: se entra a la conferencia en mute y el PeerConnection no se crea
@@ -665,7 +679,7 @@ class DesktopPeerConnectionController(
                 val pc = peerConnection
                     ?: throw IllegalStateException("PeerConnection not initialized")
 
-                if (localAudioTrack == null) {
+                if (localAudioTrack == null && sendsAudio) {
                     addLocalAudioTrack()
                 }
 
@@ -1317,7 +1331,10 @@ class DesktopPeerConnectionController(
         releaseInjectionResources()
         warnOnFailure("dispose microphone track") { localAudioTrack?.dispose() }
         localAudioTrack = null
-        warnOnFailure("dispose microphone source") { localAudioSource?.dispose() }
+        localAudioSource?.let { source ->
+            warnOnFailure("dispose microphone source") { source.dispose() }
+            DesktopAudioLifecycle.microphone(moduleId, owner, "source released")
+        }
         localAudioSource = null
 
         currentConnectionState = WebRtcConnectionState.DISCONNECTED
@@ -1367,7 +1384,7 @@ class DesktopPeerConnectionController(
         } catch (e: Throwable) {
             log.w(TAG) { "Error releasing audio module: ${e.message}" }
         }
-        if (audioDeviceModule != null) DesktopAudioLifecycle.moduleDisposed("peer")
+        if (audioDeviceModule != null) DesktopAudioLifecycle.moduleDisposed(owner, moduleId)
         audioDeviceModule = null
 
         callRecorder.dispose()

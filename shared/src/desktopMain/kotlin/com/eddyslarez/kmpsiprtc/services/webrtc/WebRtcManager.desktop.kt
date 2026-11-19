@@ -27,7 +27,15 @@ import kotlinx.coroutines.flow.StateFlow
 actual fun createWebRtcManager(): WebRtcManager = DesktopWebRtcManager()
 
 
-class DesktopWebRtcManager : WebRtcManager {
+/**
+ * @param owner nombre del módulo de audio en el log `[AudioLifecycle]`.
+ * @param sendsAudio `false` si solo recibe audio (suscriptor de la conferencia): no abre el
+ *   micrófono ni aplica la entrada elegida.
+ */
+class DesktopWebRtcManager(
+    private val owner: String = "call",
+    private val sendsAudio: Boolean = true,
+) : WebRtcManager {
     private val TAG = "DesktopWebRtcManager"
     private val coroutineScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
@@ -70,7 +78,9 @@ class DesktopWebRtcManager : WebRtcManager {
             },
             onRemoteAudioTrack = {
                 webRtcEventListener?.onRemoteAudioTrack()
-            }
+            },
+            owner = owner,
+            sendsAudio = sendsAudio,
         )
         try {
             controller.initialize()
@@ -94,7 +104,7 @@ class DesktopWebRtcManager : WebRtcManager {
             )
             audioController.initialize()
             audioController.restorePreferences(
-                DesktopAudioDevices.selectedInputId ?: preferredInputId,
+                if (sendsAudio) DesktopAudioDevices.selectedInputId ?: preferredInputId else null,
                 DesktopAudioDevices.selectedOutputId ?: preferredOutputId
             )
         } catch (t: Throwable) {
@@ -271,7 +281,7 @@ class DesktopWebRtcManager : WebRtcManager {
         }
 
         startAudioForCall()
-        DesktopAudioLifecycle.snapshot("call-start")
+        DesktopAudioLifecycle.snapshot("call-start", owner)
         return peerConnectionController.createOffer()
     }
 
@@ -284,7 +294,7 @@ class DesktopWebRtcManager : WebRtcManager {
         }
 
         startAudioForCall()
-        DesktopAudioLifecycle.snapshot("call-start")
+        DesktopAudioLifecycle.snapshot("call-start", owner)
         return peerConnectionController.createAnswer(offerSdp)
     }
 
@@ -332,7 +342,7 @@ class DesktopWebRtcManager : WebRtcManager {
      */
     override fun releaseCallResources() {
         dispose()
-        DesktopAudioLifecycle.snapshot("call-end")
+        DesktopAudioLifecycle.snapshot("call-end", owner)
     }
 
     @Synchronized
@@ -516,7 +526,7 @@ class DesktopWebRtcManager : WebRtcManager {
 
     /** Aplica [DesktopAudioDevices.selectedInputId]/[DesktopAudioDevices.selectedOutputId] si hay. */
     fun applySharedAudioSelection() {
-        DesktopAudioDevices.selectedInputId?.let { selectInput(it) }
+        if (sendsAudio) DesktopAudioDevices.selectedInputId?.let { selectInput(it) }
         DesktopAudioDevices.selectedOutputId?.let { selectOutput(it) }
     }
 

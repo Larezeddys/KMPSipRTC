@@ -181,6 +181,10 @@ class CallManager(
         audioManager.stopAllRingtones()
 
         scope.launch {
+            messageHandler.mediaGate.beginPreparation(ifNoOtherCalls = releaseLeftoverMedia())
+            var preparing = true
+            var setupFailed = false
+            var createdCallId: String? = null
             try {
                 // Asegurar que WebRTC esta inicializado ANTES de continuar
                 if (!webRtcManager.isInitialized()) {
@@ -212,6 +216,7 @@ class CallManager(
                 log.d(TAG) { "SDP offer created (${sdp.length} chars)" }
 
                 val callId = accountInfo.generateCallId()
+                createdCallId = callId
                 val md5Hash = calculateMD5(callId)
                 val callData = CallData(
                     callId = callId,
@@ -236,6 +241,9 @@ class CallManager(
                 runCatching { onCallCreated?.invoke(callId) }
                     .onFailure { log.w(TAG) { "No se pudo informar la identidad de la llamada" } }
                 CallStateManager.startOutgoingCall(callId, phoneNumber, callData)
+                // Desde aquí la llamada ya cuenta como activa: una respuesta temprana (486, 603…) libera sus medios.
+                preparing = false
+                messageHandler.mediaGate.endPreparation()
                 sipCoreManager.notifyCallStateChanged(CallState.OUTGOING_INIT)
 
                 if (recordCall) {
@@ -249,6 +257,7 @@ class CallManager(
                 sipCoreManager.notifyCallStateChanged(CallState.OUTGOING_PROGRESS)
 
             } catch (e: Exception) {
+                setupFailed = true
                 log.e(tag = TAG) { "Error creating call: ${e.stackTraceToString()}" }
                 sipCoreManager.sipCallbacks?.onCallFailed("Error creating call: ${e.message}")
 
@@ -260,7 +269,36 @@ class CallManager(
                     registerCallInHistory(callData, CallState.ERROR)
                 }
                 audioManager.stopOutgoingRingtone()
+            } finally {
+                if (preparing) messageHandler.mediaGate.endPreparation()
+                if (setupFailed) releaseMediaAfterFailedSetup(createdCallId)
             }
+        }
+    }
+
+    /** Donde los medios nacen con cada llamada (escritorio), una preparación fallida no los deja vivos. */
+    private suspend fun releaseMediaAfterFailedSetup(callId: String?) {
+        if (sipCoreManager.createsCallMediaAtStartup) return
+        messageHandler.mediaGate.runIfNoCalls(callId, "call-setup-failed") { releaseMediaQuietly() }
+    }
+
+    /**
+     * En escritorio, sin otra llamada en curso, la nueva parte de factoría y módulo de audio nuevos:
+     * lo que siga vivo es de una llamada terminada cuya liberación no llegó o aún esperaba (BYE
+     * remoto, 1,2 s), y su PeerConnection no sirve para la siguiente.
+     */
+    private fun releaseLeftoverMedia(): (() -> Unit)? {
+        if (sipCoreManager.createsCallMediaAtStartup) return null
+        return { if (webRtcManager.isInitialized()) releaseMediaQuietly() }
+    }
+
+    /** Cerrar la PeerConnection emite CLOSED: sin la marca, [handleWebRtcClosed] terminaría la llamada en curso. */
+    private fun releaseMediaQuietly() {
+        isResettingPeerConnection = true
+        try {
+            webRtcManager.releaseCallResources()
+        } finally {
+            isResettingPeerConnection = false
         }
     }
 
@@ -390,7 +428,7 @@ class CallManager(
                     // Última llamada: liberar todos los recursos de audio/WebRTC y notificar UI
                     log.d(tag = TAG) { "Last call ended, disposing audio resources" }
                     delay(500)
-                    audioManager.dispose()
+                    messageHandler.mediaGate.runIfNoCalls(callData.callId, "local-hangup") { audioManager.dispose() }
                     sipCoreManager.notifyCallStateChanged(CallState.ENDED)
                     accountInfo.resetCallState()
                     sipCoreManager.handleCallTermination()
@@ -513,6 +551,8 @@ class CallManager(
         audioManager.stopAllRingtones()
 
         scope.launch {
+            messageHandler.mediaGate.beginPreparation(callData.callId, releaseLeftoverMedia())
+            var setupFailed = false
             try {
                 // PASO 1: Inicializar WebRTC PRIMERO
                 if (!webRtcManager.isInitialized()) {
@@ -591,6 +631,7 @@ class CallManager(
                 }
 
             } catch (e: Exception) {
+                setupFailed = true
                 log.e(tag = TAG) { "Error accepting SIP call: ${e.message}" }
                 log.e(tag = TAG) { e.stackTraceToString() }
 
@@ -607,6 +648,9 @@ class CallManager(
                 } catch (declineError: Exception) {
                     log.e(tag = TAG) { "Error declining after failure: ${declineError.message}" }
                 }
+            } finally {
+                messageHandler.mediaGate.endPreparation()
+                if (setupFailed) releaseMediaAfterFailedSetup(callData.callId)
             }
         }
     }

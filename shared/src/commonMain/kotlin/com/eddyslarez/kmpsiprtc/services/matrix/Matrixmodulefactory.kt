@@ -27,6 +27,36 @@ import org.koin.core.module.Module
  */
 object MatrixModuleFactory {
     private const val TAG = "MatrixModuleFactory"
+    private const val DATABASE_FILE = "trixnity.db"
+    private val DATABASE_COMPANIONS = listOf("", "-wal", "-shm", "-journal")
+
+    /** Cómo quedó el último almacén creado (persistente o en memoria y por qué), para el diagnóstico. */
+    @kotlin.concurrent.Volatile
+    var lastStoreMode: String = "none"
+        private set
+
+    internal fun markInMemory(reason: String) {
+        lastStoreMode = "in-memory ($reason)"
+    }
+
+    /**
+     * Aparta la base de Trixnity dañada (`trixnity.db*` → `*.broken-<hora>`) para crear una limpia con
+     * la misma sesión; la media descargada se conserva. Devuelve si quedó algo apartado.
+     */
+    @OptIn(kotlin.time.ExperimentalTime::class)
+    fun quarantinePersistentStore(basePath: String): Boolean {
+        val stamp = kotlin.time.Clock.System.now().toEpochMilliseconds()
+        var moved = false
+        DATABASE_COMPANIONS.forEach { suffix ->
+            val source = "$basePath/$DATABASE_FILE$suffix".toPath()
+            if (!FileSystem.SYSTEM.exists(source)) return@forEach
+            runCatching {
+                FileSystem.SYSTEM.atomicMove(source, "$basePath/$DATABASE_FILE$suffix.broken-$stamp".toPath())
+                moved = true
+            }.onFailure { log.w(TAG) { "No se pudo apartar $DATABASE_FILE$suffix: ${it.message}" } }
+        }
+        return moved
+    }
 
     /**
      * Módulos in-memory (todo se pierde al cerrar la app).
@@ -34,6 +64,7 @@ object MatrixModuleFactory {
      */
     fun createInMemoryModules(): Pair<Module, Module> {
         log.d(TAG) { "Creating in-memory Matrix modules" }
+        if (!lastStoreMode.startsWith("in-memory")) lastStoreMode = "in-memory"
         return Pair(
             createInMemoryRepositoriesModule(),
             createInMemoryMediaStoreModule()
@@ -66,9 +97,11 @@ object MatrixModuleFactory {
                 .setDriver(BundledSQLiteDriver())
             val mod = createRoomRepositoriesModule(databaseBuilder = builder)
             log.d(TAG) { "Trixnity Room repositories enabled at: $basePath/trixnity.db" }
+            lastStoreMode = "persistent"
             mod
         } catch (t: Throwable) {
             log.w(TAG) { "Room repositories init failed (${t.message}), falling back to in-memory" }
+            markInMemory(describeMatrixFailure(t))
             createInMemoryRepositoriesModule()
         }
 

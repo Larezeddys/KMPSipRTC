@@ -92,13 +92,22 @@ Se consulta con `KmpSipRtc.getEngineInitError()`, `KmpSipRtc.observeEngineInitEr
   JavaSound: entre los mezcladores con líneas de salida se elige el de mayor parecido de nombre con el
   dispositivo de WebRTC (mínimo: la mitad de las palabras en común); si no hay pareja, la salida del
   sistema. En Windows y macOS los nombres suelen coincidir; en Linux JavaSound ve ALSA y WebRTC
-  PulseAudio, así que normalmente suena en la salida por defecto.
+  PulseAudio, y los mezcladores `hw:`/`plughw:` (que abren la tarjeta saltándose PulseAudio/PipeWire y
+  la bloquean) nunca se eligen: allí siempre suena en la salida por defecto. Cada controlador de audio
+  fija su dispositivo para JavaSound y lo suelta al liberarse (`DesktopAudioRouting`).
 
 ## 3. Ciclo de vida
 
 - El BYE (remoto y limpieza de llamada) llama a `WebRtcManager.releaseCallResources()`, que en todas
   las plataformas equivale a `dispose()`: cada llamada de escritorio vuelve a tener factoría y ADM
-  nuevos, como la versión original (sección 13).
+  nuevos, como la versión original (sección 13). Solo se libera cuando no queda otra llamada activa ni
+  otra preparándose (`CallMediaGate`), así una segunda línea que falla no deja muda a la primera.
+- En escritorio el ADM de las llamadas ya no se crea al arrancar el núcleo (en el hilo de la interfaz):
+  nace en la primera preparación de cada llamada, en `Dispatchers.IO`, y una preparación sin otras
+  llamadas suelta antes lo que quedara de la anterior. Log `[AudioLifecycle] adm#N created|disposed`.
+- Conferencia: el suscriptor no crea fuente de micrófono (`sendsAudio = false`); el ADM del selector
+  de dispositivos se libera al terminar de enumerar; una reconexión cierra las conexiones pero conserva
+  factorías y ADM (`ConferenceReconnectPolicy`: 1, 2, 4, 8… s durante 45 s).
 - Una factoría y un ADM por llamada. `closePeerConnection()` libera senders, pista y fuente
   de audio local, inyección, vídeo y pantalla. `dispose()` libera además factoría y ADM, sin el
   `Thread.sleep(200)` anterior, y el gestor se puede volver a inicializar (el scope ya no se cancela).

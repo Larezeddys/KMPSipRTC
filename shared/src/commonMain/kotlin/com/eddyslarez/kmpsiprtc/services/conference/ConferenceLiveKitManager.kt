@@ -12,7 +12,7 @@ import kotlinx.coroutines.flow.StateFlow
  * - iOS: LiveKitClient CocoaPod (ObjC interop)
  * - Desktop: Signaling custom (LiveKitSignalingClient) + webrtc-java
  */
-expect class ConferenceLiveKitManager() {
+expect class ConferenceLiveKitManager(options: ConferenceOptions = ConferenceOptions()) {
 
     // --- Estado reactivo ---
 

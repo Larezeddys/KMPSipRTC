@@ -3,6 +3,7 @@ package com.eddyslarez.kmpsiprtc.services.livekit
 import com.eddyslarez.kmpsiprtc.data.models.SdpType
 import com.eddyslarez.kmpsiprtc.data.models.WebRtcConnectionState
 import com.eddyslarez.kmpsiprtc.platform.log
+import com.eddyslarez.kmpsiprtc.platform.platformHttpClient
 import com.eddyslarez.kmpsiprtc.services.webrtc.WebRtcEventListener
 import com.eddyslarez.kmpsiprtc.services.webrtc.WebRtcManager
 import com.eddyslarez.kmpsiprtc.services.webrtc.createWebRtcManager
@@ -149,7 +150,7 @@ class LiveKitCallManager(
         userId: String,
         deviceId: String?
     ): SfuTokenResponse {
-        val client = HttpClient()
+        val client = platformHttpClient()
         try {
             val response = client.post(config.sfuServiceUrl) {
                 setBody(TextContent(buildSfuRequestBody(roomId, userId, deviceId), ContentType.Application.Json))
