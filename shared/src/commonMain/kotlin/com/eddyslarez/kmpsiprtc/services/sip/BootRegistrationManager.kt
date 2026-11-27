@@ -87,7 +87,9 @@ class BootRegistrationManager(
      */
     private suspend fun recoverAccountsFromDatabase(): List<AccountInfo> {
         return try {
-            val dbAccounts = databaseManager.getRegisteredSipAccounts().first()
+            val dbAccounts = sipCoreManager.requestedAccounts.recoverable(
+                databaseManager.getRegisteredSipAccounts().first()
+            )
             log.d(tag = TAG) { "Retrieved ${dbAccounts.size} accounts from database" }
 
             dbAccounts.mapNotNull { dbAccount ->

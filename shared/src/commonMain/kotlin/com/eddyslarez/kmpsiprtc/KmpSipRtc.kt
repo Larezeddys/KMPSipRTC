@@ -26,7 +26,10 @@ import com.eddyslarez.kmpsiprtc.services.calls.MultiCallManager
 import com.eddyslarez.kmpsiprtc.services.matrix.MatrixCall
 import com.eddyslarez.kmpsiprtc.services.matrix.MatrixConfig
 import com.eddyslarez.kmpsiprtc.services.matrix.MatrixConnectionState
+import com.eddyslarez.kmpsiprtc.services.matrix.MatrixEventLookup
 import com.eddyslarez.kmpsiprtc.services.matrix.MatrixManager
+import com.eddyslarez.kmpsiprtc.services.matrix.MatrixSearchPage
+import com.eddyslarez.kmpsiprtc.services.matrix.MatrixTimelineWindow
 import com.eddyslarez.kmpsiprtc.services.matrix.MatrixMessage
 import com.eddyslarez.kmpsiprtc.services.matrix.MatrixRoom
 import com.eddyslarez.kmpsiprtc.services.matrix.MatrixMember
@@ -101,6 +104,9 @@ class KmpSipRtc private constructor() {
 
     init {
         SipEngineErrors.listener = { error -> emitEvent(SipEvent.EngineInitFailed(error)) }
+        SipStoredCredentialErrors.listener = { error ->
+            emitEvent(SipEvent.StoredCredentialUnreadable(error.username, error.domain))
+        }
     }
 
     companion object {
@@ -331,7 +337,10 @@ class KmpSipRtc private constructor() {
                             outgoingRingtoneUri = config.outgoingRingtoneUri,
                             pushProduction = config.pushProduction,
                             apnsPushParam = config.apnsPushParam,
-                            callWaitingEnabled = config.callWaitingEnabled
+                            callWaitingEnabled = config.callWaitingEnabled,
+                            registerPacingEnabled = config.registerPacingEnabled,
+                            onlyRequestedAccounts = config.onlyRequestedAccounts,
+                            callMediaOnDemand = config.callMediaOnDemand,
                         )
                     )
 
@@ -2038,6 +2047,14 @@ class KmpSipRtc private constructor() {
 
     fun observeEngineInitError(): StateFlow<SipEngineInitError?> = SipEngineErrors.lastError
 
+    /**
+     * Cuentas cuya contraseña guardada no se pudo descifrar. Se vacían al guardar una contraseña nueva
+     * para la cuenta (registro con credenciales). También llegan como [SipEvent.StoredCredentialUnreadable].
+     */
+    fun getStoredCredentialErrors(): Set<SipStoredCredentialError> = SipStoredCredentialErrors.errors.value
+
+    fun observeStoredCredentialErrors(): StateFlow<Set<SipStoredCredentialError>> = SipStoredCredentialErrors.errors
+
     // === API PÚBLICA - TONOS DE LLAMADA ===
 
     /**
@@ -2064,6 +2081,11 @@ class KmpSipRtc private constructor() {
         } catch (e: Exception) {
             log.e(tag = TAG) { "Error setting outgoing ringtone: ${e.message}" }
         }
+    }
+
+    fun applyCallRingtoneUris(incomingUri: String?, outgoingUri: String?) {
+        sipCoreManager?.audioManager?.applyIncomingRingtoneTransient(incomingUri)
+        sipCoreManager?.audioManager?.applyOutgoingRingtoneTransient(outgoingUri)
     }
 
     /**
@@ -3582,6 +3604,56 @@ class KmpSipRtc private constructor() {
         checkInitialized()
         val matrix = matrixManager ?: run { onComplete(null); return }
         internalScope.launch { onComplete(matrix.getMediaBytesForEvent(roomId, eventId)) }
+    }
+
+    /** Lee un evento del servidor fuera del timeline cargado (citas de respuesta). */
+    suspend fun getMatrixEvent(roomId: String, eventId: String): Result<MatrixEventLookup> =
+        withMatrix { it.fetchRoomEvent(roomId, eventId) }
+
+    /** Tramo de timeline alrededor de un evento (`/context`). */
+    suspend fun getMatrixEventContext(roomId: String, eventId: String, limit: Int = 30): Result<MatrixTimelineWindow> =
+        withMatrix { it.fetchEventContext(roomId, eventId, limit) }
+
+    /** Continúa un tramo de [getMatrixEventContext] hacia atrás o hacia delante (`/messages`). */
+    suspend fun getMatrixRoomMessagesPage(
+        roomId: String,
+        from: String,
+        backwards: Boolean,
+        limit: Int = 30,
+    ): Result<MatrixTimelineWindow> = withMatrix { it.fetchRoomMessages(roomId, from, backwards, limit) }
+
+    /** Búsqueda de mensajes en el servidor (`POST /search`, `room_events`). */
+    suspend fun searchMatrixMessages(
+        query: String,
+        roomIds: List<String>,
+        orderByRecent: Boolean,
+        nextBatch: String? = null,
+        senderIds: List<String> = emptyList(),
+        containsUrl: Boolean? = null,
+    ): Result<MatrixSearchPage> =
+        withMatrix { it.searchMessages(query, roomIds, orderByRecent, nextBatch, senderIds, containsUrl) }
+
+    /** Sube media y devuelve su `mxc://`; cancelar la corrutina cancela la subida. */
+    suspend fun uploadMatrixMedia(
+        bytes: ByteArray,
+        mimeType: String,
+        onProgress: ((transferred: Long, total: Long?) -> Unit)? = null,
+    ): Result<String> = withMatrix { it.uploadMedia(bytes, mimeType, onProgress) }
+
+    /** Envía un `m.room.message` con el contenido JSON tal cual; devuelve el eventId confirmado. */
+    suspend fun sendMatrixRawMessage(roomId: String, contentJson: String): Result<String?> =
+        withMatrix { it.sendRawMessage(roomId, contentJson) }
+
+    /** `m.upload.size` del servidor Matrix, o null si aún no se conoce. */
+    fun getMatrixMediaUploadLimit(): Long? {
+        checkInitialized()
+        return matrixManager?.mediaUploadLimit()
+    }
+
+    private suspend fun <T> withMatrix(action: suspend (MatrixManager) -> Result<T>): Result<T> {
+        checkInitialized()
+        val matrix = matrixManager ?: return Result.failure(SipLibraryException("Matrix not initialized"))
+        return withContext(KmpSipRtcThreading.dispatcher) { action(matrix) }
     }
 
     /**

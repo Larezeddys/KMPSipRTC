@@ -3,10 +3,10 @@ package com.eddyslarez.kmpsiprtc.data.security
 import com.eddyslarez.kmpsiprtc.platform.DesktopDataDirs
 import com.eddyslarez.kmpsiprtc.platform.log
 import java.io.File
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.AclEntry
 import java.nio.file.attribute.AclEntryPermission
 import java.nio.file.attribute.AclEntryType
@@ -61,32 +61,37 @@ internal actual object SecretProtector {
     }
 
     internal fun loadOrCreateKey(file: File): SecretKey {
-        if (file.exists()) {
-            val bytes = Base64.getDecoder().decode(file.readText().trim())
-            require(bytes.size == SecretCipher.KEY_BYTES) { "Clave con tamaño inesperado" }
-            return SecretKeySpec(bytes, "AES")
-        }
+        if (file.exists()) return readKey(file)
         val bytes = ByteArray(SecretCipher.KEY_BYTES).also { SecureRandom().nextBytes(it) }
-        file.parentFile?.mkdirs()
-        val temp = File(file.parentFile, file.name + ".tmp")
-        temp.delete()
-        createOwnerOnlyFile(temp.toPath())
-        temp.writeText(Base64.getEncoder().encodeToString(bytes))
+        val target = file.toPath().toAbsolutePath()
+        Files.createDirectories(target.parent)
+        val temp = Files.createTempFile(target.parent, file.name, ".tmp")
         try {
-            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE)
-        } catch (e: Exception) {
-            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            restrictToOwner(temp)
+            Files.writeString(temp, Base64.getEncoder().encodeToString(bytes))
+            try {
+                Files.move(temp, target)
+            } catch (_: FileAlreadyExistsException) {
+                return readKey(file)
+            }
+            return SecretKeySpec(bytes, "AES")
+        } finally {
+            Files.deleteIfExists(temp)
         }
+    }
+
+    private fun readKey(file: File): SecretKey {
+        val bytes = Base64.getDecoder().decode(file.readText().trim())
+        require(bytes.size == SecretCipher.KEY_BYTES) { "Clave con tamaño inesperado" }
         return SecretKeySpec(bytes, "AES")
     }
 
-    private fun createOwnerOnlyFile(path: Path) {
+    private fun restrictToOwner(path: Path) {
         val fileSystem = path.fileSystem
         if ("posix" in fileSystem.supportedFileAttributeViews()) {
-            Files.createFile(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"))
             return
         }
-        Files.createFile(path)
         val acl = Files.getFileAttributeView(path, AclFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
             ?: return
         val owner = acl.owner

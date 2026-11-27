@@ -1,5 +1,6 @@
 package com.eddyslarez.kmpsiprtc.data.models
 
+import com.eddyslarez.kmpsiprtc.platform.log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -40,7 +41,11 @@ internal object SipEngineErrors {
 
     fun report(error: SipEngineInitError) {
         _lastError.value = error
-        runCatching { listener?.invoke(error) }
+        try {
+            listener?.invoke(error)
+        } catch (e: Exception) {
+            log.w(tag = "SipEngineErrors") { "No se pudo notificar el fallo del motor: ${e.message}" }
+        }
     }
 
     fun clear() {

@@ -14,8 +14,14 @@ enum class SipLogLevel(internal val priority: Int) {
  * Configuración de logs de la librería. La aplica el logger de escritorio; los loggers de
  * Android/iOS mantienen su comportamiento.
  *
- * Por defecto solo se emiten WARN y ERROR, sin mensajes SIP completos. La app sube el nivel en
- * builds de depuración o cuando el usuario activa la grabación de logs SIP.
+ * Dos salidas con filtro propio:
+ * - consola (stdout/stderr): [minLevel] y [logFullSipMessages]; por defecto WARN y sin mensajes
+ *   SIP completos.
+ * - [LibraryLogBridge] (listener de la app, p. ej. el log que se envía a desarrolladores, y los
+ *   ficheros de `setLogFileEnabled`): [bridgeMinLevel] y [bridgeFullSipMessages]; por defecto todo,
+ *   como la versión original.
+ *
+ * Ambas salidas pasan siempre por [LogRedactor.redactSecrets].
  */
 object SipLogConfig {
     @Volatile
@@ -25,6 +31,17 @@ object SipLogConfig {
     @Volatile
     var logFullSipMessages: Boolean = false
 
-    fun isEnabled(level: SipLogLevel): Boolean =
-        level != SipLogLevel.NONE && level.priority >= minLevel.priority
+    @Volatile
+    var bridgeMinLevel: SipLogLevel = SipLogLevel.DEBUG
+
+    /** Como [logFullSipMessages], para lo que llega a [LibraryLogBridge]. */
+    @Volatile
+    var bridgeFullSipMessages: Boolean = true
+
+    fun isEnabled(level: SipLogLevel): Boolean = passes(level, minLevel)
+
+    fun isBridgeEnabled(level: SipLogLevel): Boolean = passes(level, bridgeMinLevel)
+
+    private fun passes(level: SipLogLevel, threshold: SipLogLevel): Boolean =
+        level != SipLogLevel.NONE && level.priority >= threshold.priority
 }

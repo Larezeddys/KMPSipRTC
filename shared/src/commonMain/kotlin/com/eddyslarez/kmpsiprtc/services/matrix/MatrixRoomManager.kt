@@ -4,9 +4,12 @@ import com.eddyslarez.kmpsiprtc.platform.log
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration.Companion.seconds
 import net.folivo.trixnity.client.*
 import net.folivo.trixnity.client.store.RoomUser
 import net.folivo.trixnity.client.store.RoomUserReceipts
@@ -120,8 +123,11 @@ class MatrixRoomManager(
     suspend fun loadMembers(roomId: String): Flow<List<MatrixMember>>? {
         val client = clientProvider() ?: return null
         return try {
-            client.user.loadMembers(RoomId(roomId))
-            client.user.getAll(RoomId(roomId)).flattenMembers()
+            val id = RoomId(roomId)
+            // Trixnity reintenta `/members` sin fin ante fallos de red: con tope, vale lo que ya haya en el almacén.
+            client.user.loadMembers(id, wait = false)
+            withTimeoutOrNull(MEMBERS_LOAD_TIMEOUT) { client.room.getById(id).first { it?.membersLoaded == true } }
+            client.user.getAll(id).flattenMembers()
         } catch (e: Exception) {
             log.w(TAG) { "loadMembers failed: ${e.message}" }
             null
@@ -149,5 +155,9 @@ class MatrixRoomManager(
             }
             combine(flows) { arr -> arr.filterNotNull() }
         }
+    }
+
+    private companion object {
+        val MEMBERS_LOAD_TIMEOUT = 15.seconds
     }
 }

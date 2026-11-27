@@ -20,7 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.*
 
-actual class ConferenceLiveKitManager actual constructor() {
+actual class ConferenceLiveKitManager actual constructor(@Suppress("UNUSED_PARAMETER") options: ConferenceOptions) {
 
     private val TAG = "ConferenceLkManager"
 

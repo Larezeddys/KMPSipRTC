@@ -311,6 +311,9 @@ class IosWebRtcManager : WebRtcManager {
             appendLine("Initialized: ${_isInitialized.value}")
             appendLine("Connection State: ${getConnectionState()}")
 
+            appendLine("\n--- Call Audio Session ---")
+            appendLine(com.eddyslarez.kmpsiprtc.services.audio.IosCallAudioSession.diagnose())
+
             if (::audioController.isInitialized) {
                 appendLine("\n--- Audio Controller ---")
                 appendLine(audioController.diagnose())

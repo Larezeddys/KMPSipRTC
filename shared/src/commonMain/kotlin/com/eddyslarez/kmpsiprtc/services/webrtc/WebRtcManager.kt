@@ -31,8 +31,8 @@ interface WebRtcManager {
     fun dispose()
 
     /**
-     * Libera lo que ocupa una llamada terminada. Por defecto equivale a [dispose]; escritorio solo
-     * cierra la conexión y conserva factoría y módulo de audio para la siguiente llamada.
+     * Libera lo que ocupa una llamada terminada. Equivale a [dispose] en todas las plataformas; el
+     * gestor se vuelve a inicializar al empezar la siguiente llamada.
      */
     fun releaseCallResources() {
         dispose()

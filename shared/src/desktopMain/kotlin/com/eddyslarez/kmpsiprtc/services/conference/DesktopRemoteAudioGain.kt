@@ -108,12 +108,20 @@ internal class DesktopRemoteAudioGain internal constructor(
     private fun detach() {
         val current = player ?: return
         player = null
-        runCatching { track.removeSink(current) }
+        try {
+            track.removeSink(current)
+        } catch (e: Throwable) {
+            log.w(tag = TAG) { "removeSink falló: ${e.message}" }
+        }
         current.close()
     }
 
     private fun setNativeOutput(enabled: Boolean) {
-        runCatching { track.setEnabled(enabled) }
+        try {
+            track.setEnabled(enabled)
+        } catch (e: Throwable) {
+            log.w(tag = TAG) { "No se pudo ${if (enabled) "habilitar" else "deshabilitar"} la salida nativa: ${e.message}" }
+        }
     }
 
     private class GainPlayer(

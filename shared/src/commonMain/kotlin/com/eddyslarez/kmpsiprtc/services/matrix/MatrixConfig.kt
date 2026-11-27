@@ -50,4 +50,16 @@ data class MatrixConfig(
     val presenceEnabled: Boolean = true,
     /** Timeout del indicador de "escribiendo" enviado al servidor (ms). */
     val typingTimeoutMs: Long = 15000L,
+    /**
+     * Vigilante del sync completo: reinicia una petición sin respuesta, reinicia al despertar el equipo y
+     * cada pocos intentos rehace el cliente. false: solo reinicia un sync que Trixnity dejó en STOPPED.
+     */
+    val recoverStalledSync: Boolean = true,
+    /**
+     * `M_UNKNOWN_TOKEN` como cierre suave (el almacén se conserva). false: Trixnity cierra del todo y borra
+     * el almacén, como hace por sí mismo.
+     */
+    val softLogoutOnRevokedToken: Boolean = true,
+    /** `since` guardado en disco para seguir el sync tras reiniciar. false: sync inicial completo en cada login. */
+    val persistSyncToken: Boolean = true,
 )

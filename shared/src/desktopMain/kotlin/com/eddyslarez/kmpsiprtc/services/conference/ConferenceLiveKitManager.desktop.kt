@@ -5,6 +5,8 @@ import com.eddyslarez.kmpsiprtc.data.models.IceServerInfo
 import com.eddyslarez.kmpsiprtc.data.models.SdpType
 import com.eddyslarez.kmpsiprtc.data.models.WebRtcConnectionState
 import com.eddyslarez.kmpsiprtc.platform.log
+import com.eddyslarez.kmpsiprtc.services.audio.DesktopAudioLifecycle
+import com.eddyslarez.kmpsiprtc.services.audio.DesktopAudioLog
 import com.eddyslarez.kmpsiprtc.services.screencapture.DesktopScreenCaptureSupport
 import com.eddyslarez.kmpsiprtc.services.screencapture.PortalScreenCastSession
 import com.eddyslarez.kmpsiprtc.services.screencapture.ScreenShareUnavailableException
@@ -26,6 +28,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 
@@ -42,7 +45,7 @@ import kotlin.time.ExperimentalTime
  * 4. Suscribe tracks remotos via subscriber
  * 5. Mapea participantes y tracks a modelos de conference
  */
-actual class ConferenceLiveKitManager actual constructor() {
+actual class ConferenceLiveKitManager actual constructor(private val options: ConferenceOptions) {
 
     private val TAG = "ConferenceLkDesktop"
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
@@ -53,8 +56,9 @@ actual class ConferenceLiveKitManager actual constructor() {
     // WebRTC PeerConnections
     private var publisherWebRtc: DesktopWebRtcManager? = null
     @Volatile private var subscriberWebRtc: DesktopWebRtcManager? = null
-    // Reutiliza como publisher la factory creada para el selector de dispositivos.
-    private var deviceDiscoveryWebRtc: DesktopWebRtcManager? = null
+    // Factoría y módulo de audio que sobreviven a una reconexión, con la conexión ya cerrada.
+    private val parkedPublisher = ParkedAudioModule<DesktopWebRtcManager> { it.dispose() }
+    private val parkedSubscriber = ParkedAudioModule<DesktopWebRtcManager> { it.dispose() }
 
     @Volatile private var joinResponse: LiveKitJoinResponse? = null
     private var localIdentity: String = ""
@@ -104,15 +108,18 @@ actual class ConferenceLiveKitManager actual constructor() {
     private val activeSpeakerSids = ConcurrentHashMap.newKeySet<String>()
     private var selectedSpeakerId: String? = null
 
-    // Reconexión automática ante caídas inesperadas de la señalización (ver
-    // onDisconnected). El servidor a veces cierra el WebSocket sin que haya un
-    // error visible del lado del cliente; en vez de expulsar al usuario al
-    // catálogo, reintentamos unas pocas veces con el mismo url/token antes de
-    // rendirnos.
-    private var lastConnectUrl: String? = null
-    private var lastConnectToken: String? = null
+    // Reconexión automática ante caídas inesperadas de la señalización o del publicador (ver
+    // startReconnection). El servidor a veces cierra el WebSocket sin que haya un error visible
+    // del lado del cliente; en vez de expulsar al usuario al catálogo, se reintenta con el mismo
+    // url/token según ConferenceReconnectPolicy. Los intentos se cuentan desde la primera caída
+    // hasta volver a CONNECTED.
+    @Volatile private var lastConnectUrl: String? = null
+    @Volatile private var lastConnectToken: String? = null
     private var reconnectAttempts = 0
-    private val maxReconnectAttempts = 3
+    private var reconnectStartedAtMs = 0L
+    private val reconnectPolicy = ConferenceReconnectPolicy()
+    private val reconnecting = AtomicBoolean(false)
+    @Volatile private var reconnectJob: Job? = null
 
     // Estado interno
     private val _participants = MutableStateFlow<List<LkParticipant>>(emptyList())
@@ -185,6 +192,8 @@ actual class ConferenceLiveKitManager actual constructor() {
             return
         }
 
+        reconnectJob?.cancel()
+        reconnectAttempts = 0
         lastConnectUrl = url
         lastConnectToken = token
         _connectionState.value = LkConnectionState.CONNECTING
@@ -192,33 +201,126 @@ actual class ConferenceLiveKitManager actual constructor() {
         log.d(tag = TAG) { "Conectando a LiveKit Desktop: $url" }
 
         try {
-            // Configurar listener de signaling
-            setupSignalingListener()
-
-            // Conectar WebSocket (el URL ya tiene el token)
-            signalingClient.connect(url, token)
-
-            // Esperar JoinResponse
-            withTimeout(15_000) {
-                while (joinResponse == null) {
-                    delay(50)
-                }
-            }
-
-            // NO marcar CONNECTED aquí — solo el handshake de signaling terminó.
-            // El estado pasa a CONNECTED cuando el publisher PeerConnection llegue a
-            // WebRtcConnectionState.CONNECTED (ver listener en setupPublisher).
-            localIdentity = joinResponse?.participantIdentity ?: participantName
-            if (localName.isEmpty()) localName = joinResponse?.participantName ?: participantName
-            log.d(tag = TAG) { "Signaling listo (Identity: $localIdentity, name: $localName). Esperando publisher RTC..." }
-
-            rebuildParticipantList()
-
+            connectSignaling(url, token, participantName)
         } catch (e: Exception) {
             log.e(tag = TAG) { "Error conectando Desktop: ${e.message}" }
             _connectionState.value = LkConnectionState.ERROR
             cleanup()
             throw e
+        }
+    }
+
+    /**
+     * Abre la señalización y espera el JoinResponse. Falla en cuanto el WebSocket no conecta o se
+     * cierra, sin agotar los 15 s: la reconexión cuenta con eso para reintentar a tiempo.
+     */
+    private suspend fun connectSignaling(url: String, token: String, participantName: String) {
+        setupSignalingListener()
+
+        // Conectar WebSocket (el URL ya tiene el token)
+        signalingClient.connect(url, token)
+
+        withTimeout(15_000) {
+            while (joinResponse == null) {
+                when (val signaling = signalingClient.connectionState.value) {
+                    is LiveKitConnectionState.Error,
+                    LiveKitConnectionState.Disconnected -> {
+                        log.w(tag = TAG) { "Señalización caída antes del JoinResponse: $signaling" }
+                        throw SignalingClosedException()
+                    }
+                    else -> delay(50)
+                }
+            }
+        }
+
+        // NO marcar CONNECTED aquí — solo el handshake de signaling terminó.
+        // El estado pasa a CONNECTED cuando el publisher PeerConnection llegue a
+        // WebRtcConnectionState.CONNECTED (ver listener en setupPublisher).
+        localIdentity = joinResponse?.participantIdentity ?: participantName
+        if (localName.isEmpty()) localName = joinResponse?.participantName ?: participantName
+        log.d(tag = TAG) { "Signaling listo (Identity: $localIdentity, name: $localName). Esperando publisher RTC..." }
+
+        rebuildParticipantList()
+    }
+
+    private fun isCurrentSession(url: String, token: String): Boolean =
+        lastConnectUrl == url && lastConnectToken == token
+
+    /**
+     * Rehace la entrada a la sala tras perder la señalización o el publicador, con el mismo
+     * url/token. Las conexiones se cierran; con `keepAudioOnReconnect` factoría y módulo de audio se
+     * aparcan para el intento siguiente ([ParkedAudioModule]). Solo corre un bucle a la vez;
+     * [disconnect] lo cancela.
+     */
+    private fun startReconnection(reason: String) {
+        val url = lastConnectUrl
+        val token = lastConnectToken
+        if (url == null || token == null) return
+        if (!reconnecting.compareAndSet(false, true)) return
+        if (reconnectAttempts == 0) reconnectStartedAtMs = currentTimeMs()
+        val name = localName
+        reconnectJob = scope.launch {
+            var cancelled = false
+            try {
+                reconnectLoop(url, token, name, reason)
+            } catch (e: CancellationException) {
+                cancelled = true
+                throw e
+            } finally {
+                reconnecting.set(false)
+                val stillWanted = !cancelled && isCurrentSession(url, token) &&
+                    _connectionState.value == LkConnectionState.RECONNECTING && !signalingClient.isConnected()
+                if (stillWanted) startReconnection("señalización caída durante la reconexión")
+            }
+        }
+    }
+
+    private suspend fun reconnectLoop(url: String, token: String, name: String, reason: String) {
+        _connectionState.value = LkConnectionState.RECONNECTING
+        closeSignalingQuietly()
+        cleanup(keepAudio = options.keepAudioOnReconnect)
+        _participants.value = emptyList()
+        _videoTracks.value = emptyList()
+        while (true) {
+            val attempt = reconnectAttempts + 1
+            val wait = reconnectPolicy.delayBeforeAttempt(attempt, currentTimeMs() - reconnectStartedAtMs) ?: break
+            reconnectAttempts = attempt
+            log.w(tag = TAG) { "Reconexión automática $attempt ($reason) en $wait ms…" }
+            delay(wait)
+            if (!isCurrentSession(url, token)) return
+            try {
+                connectSignaling(url, token, name)
+                if (!signalingClient.isConnected()) throw IllegalStateException("WebSocket cerrado tras el JoinResponse")
+                log.w(tag = TAG) { "Reconexión automática $attempt: señalización recuperada" }
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.w(tag = TAG) { "Reconexión automática $attempt falló: ${e.message}" }
+                closeSignalingQuietly()
+                // El intento pudo llegar al JoinResponse y crear gestores: se aparcan (o se liberan sin
+                // conservar el audio) y se olvida ese JoinResponse, o el siguiente intento lo daría por suyo.
+                cleanup(keepAudio = options.keepAudioOnReconnect)
+                if (!isCurrentSession(url, token)) return
+            }
+        }
+        log.e(tag = TAG) { "Reconexión agotada tras $reconnectAttempts intentos: se sale de la sala" }
+        _lastDisconnectReason.value = LkDisconnectReason.SIGNAL_CLOSE
+        cleanup()
+        reconnectAttempts = 0
+        _connectionState.value = LkConnectionState.DISCONNECTED
+        _participants.value = emptyList()
+        _videoTracks.value = emptyList()
+        _mediaState.value = LkMediaState()
+    }
+
+    private suspend fun closeSignalingQuietly() {
+        try {
+            signalingClient.disconnect()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.w(tag = TAG) { "Error cerrando la señalización: ${e.message}" }
         }
     }
 
@@ -233,9 +335,10 @@ actual class ConferenceLiveKitManager actual constructor() {
         // un error "se perdió la conexión" que no correspondía.
         _connectionState.value = LkConnectionState.DISCONNECTED
         // Salida intencional: no debe disparar un reintento automático de reconexión.
-        reconnectAttempts = 0
         lastConnectUrl = null
         lastConnectToken = null
+        reconnectJob?.cancel()
+        reconnectAttempts = 0
         try {
             signalingClient.disconnect()
         } catch (e: Exception) {
@@ -449,17 +552,29 @@ actual class ConferenceLiveKitManager actual constructor() {
         rebuildParticipantList()
     }
 
-    actual suspend fun loadDevices(): LkDevices = rtcLifecycleMutex.withLock {
+    /**
+     * Fuera de la sala el módulo de audio que enumera solo vive mientras enumera: uno guardado
+     * desde el vestíbulo seguiría vivo horas, con su contexto de PulseAudio y su sondeo de
+     * dispositivos, y el publicador nacería con un grafo de dispositivos viejo.
+     */
+    actual suspend fun loadDevices(): LkDevices = withContext(Dispatchers.IO) {
+        rtcLifecycleMutex.withLock {
+            val existing = publisherWebRtc
+            val webRtc = existing ?: DesktopWebRtcManager(owner = "conference-devices").also { it.initialize() }
+            try {
+                enumerateDevices(webRtc)
+            } finally {
+                if (existing == null) webRtc.dispose()
+            }
+        }
+    }
+
+    private fun enumerateDevices(webRtc: DesktopWebRtcManager): LkDevices {
         val cameras = mutableListOf<LkDevice>()
         val microphones = mutableListOf<LkDevice>()
         val speakers = mutableListOf<LkDevice>()
         val screenShareSources = mutableListOf<LkDevice>()
 
-        // Obtener dispositivos de audio via WebRtcManager
-        val webRtc = publisherWebRtc ?: deviceDiscoveryWebRtc ?: DesktopWebRtcManager().also { manager ->
-            manager.initialize()
-            deviceDiscoveryWebRtc = manager
-        }
         try {
             val (inputs, outputs) = webRtc.getAllAudioDevices()
 
@@ -489,14 +604,14 @@ actual class ConferenceLiveKitManager actual constructor() {
                 val n = d.name
                 if (nameSuggestsSpeaker(n) && !nameSuggestsMic(n)) return@forEach
                 val label = linuxAudioDeviceLabel(n, isInput = true) ?: return@forEach
-                if (seenMics.add(label)) microphones.add(LkDevice(n, label))
+                if (seenMics.add(n)) microphones.add(LkDevice(n, label))
             }
             // 2) Outputs declarados: incluir solo si suenan a speaker, excluir si son mics.
             outputs.forEach { d ->
                 val n = d.name
                 if (nameSuggestsMic(n) && !nameSuggestsSpeaker(n)) return@forEach
                 val label = linuxAudioDeviceLabel(n, isInput = false) ?: return@forEach
-                if (seenSpeakers.add(label)) speakers.add(LkDevice(n, label))
+                if (seenSpeakers.add(n)) speakers.add(LkDevice(n, label))
             }
         } catch (e: Exception) {
             log.w(tag = TAG) { "Error enumerando dispositivos: ${e.message}" }
@@ -532,7 +647,7 @@ actual class ConferenceLiveKitManager actual constructor() {
             log.w(tag = TAG) { "Error enumerando pantallas: ${e.message}" }
         }
 
-        LkDevices(
+        return LkDevices(
             cameras = cameras,
             microphones = microphones,
             speakers = speakers,
@@ -540,7 +655,9 @@ actual class ConferenceLiveKitManager actual constructor() {
             selectedCameraId = selectedCameraId
                 ?: cameras.firstOrNull { it.id != "none" }?.id
                 ?: cameras.firstOrNull()?.id,
-            selectedMicrophoneId = selectedMicrophoneId ?: microphones.firstOrNull()?.id,
+            selectedMicrophoneId = selectedMicrophoneId
+                ?: webRtc.getPinnedInputDevice()?.name?.takeIf { pinned -> microphones.any { it.id == pinned } }
+                ?: microphones.firstOrNull()?.id,
             selectedSpeakerId = selectedSpeakerId ?: speakers.firstOrNull()?.id,
             selectedScreenShareSourceId = selectedScreenShareSourceId ?: screenShareSources.firstOrNull()?.id,
         )
@@ -558,7 +675,6 @@ actual class ConferenceLiveKitManager actual constructor() {
             .trim()
 
         return when {
-            lower.contains("vx2000") || lower.contains("life") -> "Microsoft LifeCam VX-2000"
             lower.contains("pch") -> "Audio interno"
             base.equals("device", ignoreCase = true) -> if (isInput) "Micrófono del sistema" else "Salida del sistema"
             base.isBlank() -> null
@@ -580,7 +696,10 @@ actual class ConferenceLiveKitManager actual constructor() {
     actual suspend fun selectMicrophone(deviceId: String) {
         log.d(tag = TAG) { "selectMicrophone: $deviceId" }
         selectedMicrophoneId = deviceId
-        if (deviceId == "default") return
+        if (deviceId == "default") {
+            publisherWebRtc?.useSystemDefaultInput()
+            return
+        }
         val ok = publisherWebRtc?.selectAudioInputDeviceByName(deviceId) ?: false
         if (!ok) log.w(tag = TAG) { "selectMicrophone falló para: $deviceId" }
     }
@@ -588,11 +707,23 @@ actual class ConferenceLiveKitManager actual constructor() {
     actual suspend fun selectSpeaker(deviceId: String) {
         log.d(tag = TAG) { "selectSpeaker: $deviceId" }
         selectedSpeakerId = deviceId
-        if (deviceId == "default") return
+        if (deviceId == "default") {
+            subscriberWebRtc?.useSystemDefaultOutput()
+            publisherWebRtc?.useSystemDefaultOutput()
+            return
+        }
         // Aplicar a ambos PCs por si la salida se enruta por cualquiera de ellos.
         val okSub = subscriberWebRtc?.selectAudioOutputDeviceByName(deviceId) ?: false
         val okPub = publisherWebRtc?.selectAudioOutputDeviceByName(deviceId) ?: false
         if (!okSub && !okPub) log.w(tag = TAG) { "selectSpeaker falló para: $deviceId" }
+    }
+
+    private fun applyConferenceSpeaker(manager: DesktopWebRtcManager) {
+        when (val speaker = selectedSpeakerId) {
+            null -> Unit
+            "default" -> manager.useSystemDefaultOutput()
+            else -> manager.selectAudioOutputDeviceByName(speaker)
+        }
     }
 
     actual suspend fun selectScreenShareSource(deviceId: String) {
@@ -704,7 +835,11 @@ actual class ConferenceLiveKitManager actual constructor() {
                         setupPublisher()
                     } catch (e: Exception) {
                         log.e(tag = TAG) { "Error configurando publisher: ${e.message}" }
-                        _connectionState.value = LkConnectionState.ERROR
+                        if (_connectionState.value == LkConnectionState.RECONNECTING && lastConnectUrl != null) {
+                            startReconnection("fallo al preparar las conexiones")
+                        } else {
+                            _connectionState.value = LkConnectionState.ERROR
+                        }
                     }
                 }
             }
@@ -805,7 +940,7 @@ actual class ConferenceLiveKitManager actual constructor() {
                     _connectionState.value = LkConnectionState.CONNECTED
                     reconnectAttempts = 0
                     log.d(tag = TAG) { "Marcando CONNECTED por TrackPublished (fallback)" }
-                    requestHandStateSync()
+                    requestHandStateSyncRepeatedly()
                     announcePlatformRepeatedly()
                 }
             }
@@ -843,7 +978,15 @@ actual class ConferenceLiveKitManager actual constructor() {
             override fun onLeave(canReconnect: Boolean, reason: Int) {
                 val mappedReason = reason.toLkDisconnectReason()
                 log.w(tag = TAG) { "Leave recibido: canReconnect=$canReconnect, reason=$reason ($mappedReason)" }
+                if (canReconnect && _connectionState.value != LkConnectionState.DISCONNECTED) {
+                    startReconnection("leave del servidor con canReconnect")
+                    return
+                }
                 _lastDisconnectReason.value = mappedReason
+                // Sin esto el cierre del WebSocket que sigue al Leave se toma por una caída y reconecta.
+                lastConnectUrl = null
+                lastConnectToken = null
+                reconnectJob?.cancel()
                 scope.launch {
                     cleanup()
                     _connectionState.value = LkConnectionState.DISCONNECTED
@@ -855,43 +998,13 @@ actual class ConferenceLiveKitManager actual constructor() {
                 log.w(tag = TAG) { "Signaling onDisconnected — WebSocket cayó" }
                 // Si estábamos en sesión activa, el WebSocket murió por su cuenta
                 // (no fue un disconnect intencional desde la app, ya que disconnect()
-                // pone el estado a DISCONNECTED ANTES de cerrar el socket).
+                // pone el estado a DISCONNECTED ANTES de cerrar el socket). Antes del
+                // JoinResponse el fallo lo gestiona connect().
                 val current = _connectionState.value
-                if (current == LkConnectionState.CONNECTED ||
-                    current == LkConnectionState.CONNECTING) {
-                    val url = lastConnectUrl
-                    val token = lastConnectToken
-                    val name = localName
-                    if (url != null && token != null && reconnectAttempts < maxReconnectAttempts) {
-                        reconnectAttempts++
-                        val attempt = reconnectAttempts
-                        log.w(tag = TAG) { "Reconexión automática $attempt/$maxReconnectAttempts tras caída de señalización…" }
-                        scope.launch {
-                            cleanup()
-                            _connectionState.value = LkConnectionState.CONNECTING
-                            _participants.value = emptyList()
-                            _videoTracks.value = emptyList()
-                            delay(1000L * attempt) // backoff simple: 1s, 2s, 3s
-                            try {
-                                connect(url, token, name)
-                            } catch (e: Exception) {
-                                log.e(tag = TAG) { "Reconexión automática falló: ${e.message}" }
-                            }
-                        }
-                    } else {
-                        // Se agotaron los reintentos automáticos: ahora sí propagamos el
-                        // estado a la UI para que vuelva al catálogo y el usuario reintente
-                        // manualmente.
-                        _lastDisconnectReason.value = LkDisconnectReason.SIGNAL_CLOSE
-                        scope.launch {
-                            cleanup()
-                            _connectionState.value = LkConnectionState.DISCONNECTED
-                            _participants.value = emptyList()
-                            _videoTracks.value = emptyList()
-                            _mediaState.value = LkMediaState()
-                        }
-                    }
-                }
+                val inSession = current == LkConnectionState.CONNECTED ||
+                    current == LkConnectionState.RECONNECTING ||
+                    (current == LkConnectionState.CONNECTING && joinResponse != null)
+                if (inSession) startReconnection("caída de señalización")
             }
 
             override fun onError(error: Exception) {
@@ -904,6 +1017,8 @@ actual class ConferenceLiveKitManager actual constructor() {
 
     private suspend fun setupPublisher() = rtcLifecycleMutex.withLock {
         if (publisherWebRtc != null || subscriberWebRtc != null) return@withLock
+        // Un JoinResponse que llega mientras se sale de la sala no debe crear módulos que ya nadie libera.
+        if (joinResponse == null || lastConnectUrl == null) return@withLock
         log.d(tag = TAG) { "Inicializando publisher + subscriber WebRTC" }
 
         // CRÍTICO: extraer ICE servers (STUN + TURN con credenciales) del JoinResponse.
@@ -923,12 +1038,17 @@ actual class ConferenceLiveKitManager actual constructor() {
             iceServersTriples.joinToString { it.urls.joinToString(",") }
         }
 
+        DesktopAudioLifecycle.snapshot("conference-open")
         // 1. Crear subscriber PRIMERO (el offer puede llegar durante setupPublisher)
-        val sub = DesktopWebRtcManager()
+        val reusedSubscriber = parkedSubscriber.take()
+        val sub = reusedSubscriber ?: DesktopWebRtcManager(owner = "conference-sub", sendsAudio = false)
+        if (reusedSubscriber != null) DesktopAudioLog.lifecycle("conference subscriber audio module reused after reconnection")
         subscriberWebRtc = sub
         synchronized(audioGainLock) { remoteAudioClosing = false }
         subscriberIceReady = false
         sub.initialize()
+        sub.applySharedAudioSelection()
+        applyConferenceSpeaker(sub)
         if (iceServersTriples.isNotEmpty()) sub.setIceServers(iceServersTriples)
         sub.setListener(object : WebRtcEventListener {
             override fun onIceCandidate(candidate: String, sdpMid: String, sdpMLineIndex: Int) {
@@ -982,10 +1102,25 @@ actual class ConferenceLiveKitManager actual constructor() {
         drainSubscriberOffers()
 
         // 2. Crear publisher
-        val pub = deviceDiscoveryWebRtc ?: DesktopWebRtcManager().also { it.initialize() }
-        deviceDiscoveryWebRtc = null
+        val reusedPublisher = parkedPublisher.take()
+        val pub = reusedPublisher ?: DesktopWebRtcManager(owner = "conference-pub")
+        if (reusedPublisher != null) DesktopAudioLog.lifecycle("conference publisher audio module reused after reconnection")
+        pub.initialize()
         publisherWebRtc = pub
         publisherIceReady = false
+        pub.applySharedAudioSelection()
+        when (val mic = selectedMicrophoneId) {
+            null -> Unit
+            "default" -> pub.useSystemDefaultInput()
+            else -> if (!pub.selectAudioInputDeviceByName(mic)) {
+                log.w(tag = TAG) { "Micrófono elegido en la sala no disponible; se usa el del sistema" }
+            }
+        }
+        applyConferenceSpeaker(pub)
+        DesktopAudioLog.info(
+            "conference publisher ready: micEnabled=${_mediaState.value.microphoneEnabled} pinnedInput=" +
+                (pub.getPinnedInputDevice()?.let { DesktopAudioLog.describe(it.name, it.descriptor) } ?: "no (system default)")
+        )
         // ICE servers también para publisher — DEBE estar antes de createOffer.
         if (iceServersTriples.isNotEmpty()) pub.setIceServers(iceServersTriples)
         pub.setAudioEnabled(true)
@@ -1012,13 +1147,18 @@ actual class ConferenceLiveKitManager actual constructor() {
                             _connectionState.value = LkConnectionState.CONNECTED
                             reconnectAttempts = 0
                             log.d(tag = TAG) { "Publisher RTC CONNECTED — sala lista" }
-                            requestHandStateSync()
+                            requestHandStateSyncRepeatedly()
                             announcePlatformRepeatedly()
                         }
                     }
                     WebRtcConnectionState.FAILED -> {
-                        log.e(tag = TAG) { "Publisher RTC FAILED — marcando ERROR" }
-                        _connectionState.value = LkConnectionState.ERROR
+                        if (lastConnectUrl != null && _connectionState.value != LkConnectionState.DISCONNECTED) {
+                            log.e(tag = TAG) { "Publisher RTC FAILED — se rehace la entrada a la sala" }
+                            startReconnection("publicador FAILED")
+                        } else {
+                            log.e(tag = TAG) { "Publisher RTC FAILED — marcando ERROR" }
+                            _connectionState.value = LkConnectionState.ERROR
+                        }
                     }
                     // NO actuamos en DISCONNECTED/CLOSED: durante renegociaciones (al añadir
                     // cámara o screen share) el publisher pasa por estados transitorios y
@@ -1287,7 +1427,7 @@ actual class ConferenceLiveKitManager actual constructor() {
      * Igual que el chat: hay que envolver en livekit.DataPacket/UserPacket o el SFU
      * lo descarta.
      */
-    private fun publishDataPacket(payload: String) {
+    private fun publishDataPacket(payload: String): Boolean {
         val bytes = LiveKitProto.encodeUserDataPacket(payload.encodeToByteArray())
         val sent = publisherWebRtc?.sendDataChannelMessage(bytes) ?: false
         if (!sent) {
@@ -1295,7 +1435,9 @@ actual class ConferenceLiveKitManager actual constructor() {
             if (!fallbackSent) {
                 log.w(tag = TAG) { "No hay data channel disponible para enviar: $payload" }
             }
+            return fallbackSent
         }
+        return true
     }
 
     // ==================== PLATAFORMA ====================
@@ -1335,10 +1477,23 @@ actual class ConferenceLiveKitManager actual constructor() {
         rebuildParticipantList()
     }
 
-    private fun requestHandStateSync() {
-        if (localIdentity.isBlank()) return
-        publishDataPacket("""{"type":"hand/sync/request","at":${currentTimeMs()},"participantIdentity":"$localIdentity"}""")
-        publishLocalHandState()
+    /** Como [announcePlatformRepeatedly]: el data channel suele rechazar los envíos justo al conectar. */
+    private fun requestHandStateSyncRepeatedly() {
+        scope.launch {
+            repeat(PLATFORM_ANNOUNCE_ATTEMPTS) {
+                if (_connectionState.value != LkConnectionState.CONNECTED) return@launch
+                if (requestHandStateSync()) return@launch
+                delay(PLATFORM_ANNOUNCE_RETRY_INTERVAL_MS)
+            }
+        }
+    }
+
+    /** `true` si la petición salió (o no hay identidad a la que responder). */
+    private fun requestHandStateSync(): Boolean {
+        if (localIdentity.isBlank()) return true
+        val sent = publishDataPacket("""{"type":"hand/sync/request","at":${currentTimeMs()},"participantIdentity":"$localIdentity"}""")
+        if (sent) publishLocalHandState()
+        return sent
     }
 
     private fun publishLocalHandState() {
@@ -1430,7 +1585,16 @@ actual class ConferenceLiveKitManager actual constructor() {
 
     // ==================== CLEANUP ====================
 
-    private suspend fun cleanup() = rtcLifecycleMutex.withLock {
+    /**
+     * Con [keepAudio] (reconexión) solo se cierran las conexiones: factoría y módulo de audio
+     * quedan para el intento siguiente. Sin él se libera todo, también lo guardado de una
+     * reconexión. Las liberaciones nativas nunca corren en el hilo de la interfaz ni se cancelan
+     * a medias.
+     */
+    private suspend fun cleanup(keepAudio: Boolean = false) =
+        withContext(Dispatchers.IO + NonCancellable) { cleanupLocked(keepAudio) }
+
+    private suspend fun cleanupLocked(keepAudio: Boolean) = rtcLifecycleMutex.withLock {
         publisherSdpMutex.withLock {
             subscriberOfferMutex.withLock {
                 localAudioCid = null
@@ -1438,9 +1602,9 @@ actual class ConferenceLiveKitManager actual constructor() {
                 serverKnownMicMuted = null
                 activeSpeakerSids.clear()
 
-                publisherWebRtc?.closePeerConnection()
-                publisherWebRtc?.dispose()
+                val oldPublisher = publisherWebRtc
                 publisherWebRtc = null
+                oldPublisher?.closePeerConnection()
                 releaseRemoteAudioGains()
                 val oldSubscriber = synchronized(remoteMediaLock) {
                     val current = subscriberWebRtc
@@ -1451,9 +1615,11 @@ actual class ConferenceLiveKitManager actual constructor() {
                     current
                 }
                 oldSubscriber?.closePeerConnection()
-                oldSubscriber?.dispose()
-                deviceDiscoveryWebRtc?.dispose()
-                deviceDiscoveryWebRtc = null
+                try {
+                    parkedPublisher.park(oldPublisher, keepAudio)
+                } finally {
+                    parkedSubscriber.park(oldSubscriber, keepAudio)
+                }
                 publisherIceReady = false
                 subscriberIceReady = false
                 subscriberReady = false
@@ -1469,6 +1635,7 @@ actual class ConferenceLiveKitManager actual constructor() {
                 // Se conservan las preferencias de cámara, micrófono, altavoz y pantalla entre reconexiones.
             }
         }
+        DesktopAudioLifecycle.snapshot(if (keepAudio) "conference-reconnecting" else "conference-closed")
     }
 
     private suspend fun renegotiatePublisher(publisher: DesktopWebRtcManager) {
@@ -1508,3 +1675,6 @@ private const val PLATFORM_ANNOUNCE_ATTEMPTS = 4
 private const val DEFAULT_PLAYBACK_VOLUME_PERCENT = 100
 private const val MAX_PLAYBACK_VOLUME_PERCENT = 150
 private const val PLATFORM_ANNOUNCE_RETRY_INTERVAL_MS = 1500L
+
+/** Sin mensaje a propósito: la app enseña entonces su propio texto de «no se pudo entrar». */
+private class SignalingClosedException : IllegalStateException()

@@ -157,7 +157,7 @@ class DesktopAudioManagerImpl : AudioManager {
         } catch (e: Exception) {
             if (!shouldStop()) {
                 log.w(tag = TAG) { "Error reproduciendo audio: ${e.message}" }
-                }
+            }
             return false
         } finally {
             lineRef(null)

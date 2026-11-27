@@ -5,8 +5,10 @@ import com.eddyslarez.kmpsiprtc.data.database.entities.AppConfigEntity
 import com.eddyslarez.kmpsiprtc.data.models.AudioDevice
 import com.eddyslarez.kmpsiprtc.data.models.WebRtcConnectionState
 import com.eddyslarez.kmpsiprtc.platform.log
+import com.eddyslarez.kmpsiprtc.platform.platformCreatesCallMediaAtStartup
 import com.eddyslarez.kmpsiprtc.services.audio.AudioDeviceManager
 import com.eddyslarez.kmpsiprtc.services.audio.AudioManager
+import com.eddyslarez.kmpsiprtc.services.audio.createResourceUtils
 import com.eddyslarez.kmpsiprtc.services.webrtc.WebRtcEventListener
 import com.eddyslarez.kmpsiprtc.services.webrtc.WebRtcManager
 import kotlinx.coroutines.CoroutineScope
@@ -22,11 +24,14 @@ import kotlinx.coroutines.withTimeout
 
 class SipAudioManager(
     private val audioManager: AudioManager,
-    private val webRtcManager: WebRtcManager
+    private val webRtcManager: WebRtcManager,
+    private val createsCallMediaAtStartup: Boolean = platformCreatesCallMediaAtStartup(),
 ) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val audioDeviceManager = AudioDeviceManager()
-    private var loadedConfig: AppConfigEntity? = null
+    private val resourceUtils by lazy { createResourceUtils() }
+    @Volatile private var globalIncomingRingtone: String? = null
+    @Volatile private var globalOutgoingRingtone: String? = null
 
     companion object {
         private const val TAG = "SipAudioManager"
@@ -36,7 +41,7 @@ class SipAudioManager(
      * Inicializar componentes de audio
      */
     fun initialize() {
-        webRtcManager.initialize()
+        if (createsCallMediaAtStartup) webRtcManager.initialize()
         setupWebRtcAudioListener()
         refreshAudioDevices()
     }
@@ -228,7 +233,8 @@ class SipAudioManager(
         try {
             // Aplicar al reproductor de inmediato: si esto fuera async, un
             // playIncomingRingtone() inmediatamente posterior sonaría con el tono viejo.
-            audioManager.setIncomingRingtone(uri)
+            globalIncomingRingtone = uri
+            applyIncomingRingtoneTransient(null)
             scope.launch {
                 databaseManager?.updateIncomingRingtoneUri(uri)
                 log.d(tag = TAG) { "Incoming ringtone URI saved to database: $uri" }
@@ -243,7 +249,8 @@ class SipAudioManager(
      */
     fun saveOutgoingRingtoneUri(uri: String, databaseManager: DatabaseManager?) {
         try {
-            audioManager.setOutgoingRingtone(uri)
+            globalOutgoingRingtone = uri
+            applyOutgoingRingtoneTransient(null)
             scope.launch {
                 databaseManager?.updateOutgoingRingtoneUri(uri)
                 log.d(tag = TAG) { "Outgoing ringtone URI saved to database: $uri" }
@@ -258,12 +265,20 @@ class SipAudioManager(
      * Usado para tonos por cuenta SIP: al llegar/iniciar una llamada se aplica el
      * tono de esa cuenta sin sobrescribir el tono global del usuario.
      */
-    fun applyIncomingRingtoneTransient(uri: String) {
-        audioManager.setIncomingRingtone(uri)
+    fun applyIncomingRingtoneTransient(uri: String?) {
+        audioManager.setIncomingRingtone(
+            uri?.takeIf { it.isNotBlank() }
+                ?: globalIncomingRingtone?.takeIf { it.isNotBlank() }
+                ?: resourceUtils.getDefaultIncomingRingtonePath().orEmpty(),
+        )
     }
 
-    fun applyOutgoingRingtoneTransient(uri: String) {
-        audioManager.setOutgoingRingtone(uri)
+    fun applyOutgoingRingtoneTransient(uri: String?) {
+        audioManager.setOutgoingRingtone(
+            uri?.takeIf { it.isNotBlank() }
+                ?: globalOutgoingRingtone?.takeIf { it.isNotBlank() }
+                ?: resourceUtils.getDefaultOutgoingRingtonePath().orEmpty(),
+        )
     }
 
     /**
@@ -273,8 +288,10 @@ class SipAudioManager(
         try {
             databaseManager?.updateRingtoneUris(incomingUri, outgoingUri)
 
-            incomingUri?.let { audioManager.setIncomingRingtone(it) }
-            outgoingUri?.let { audioManager.setOutgoingRingtone(it) }
+            globalIncomingRingtone = incomingUri
+            globalOutgoingRingtone = outgoingUri
+            applyIncomingRingtoneTransient(null)
+            applyOutgoingRingtoneTransient(null)
 
             log.d(tag = TAG) { "Both ringtone URIs saved to database - Incoming: $incomingUri, Outgoing: $outgoingUri" }
         } catch (e: Exception) {
@@ -286,29 +303,10 @@ class SipAudioManager(
      * Cargar configuraciÃ³n de audio desde base de datos
      */
     fun loadAudioConfigFromDatabase(config: AppConfigEntity?) {
-        loadedConfig = config
-        config?.let { appConfig ->
-            // Aplicar ringtones
-            appConfig.incomingRingtoneUri?.let { string ->
-                try {
-                    val uri = (string)
-                    audioManager.setIncomingRingtone(uri)
-                    log.d(tag = TAG) { "Loaded incoming ringtone from DB: $string" }
-                } catch (e: Exception) {
-                    log.e(tag = TAG) { "Error loading incoming ringtone URI: ${e.message}" }
-                }
-            }
-
-            appConfig.outgoingRingtoneUri?.let { string ->
-                try {
-                    val uri = (string)
-                    audioManager.setOutgoingRingtone(uri)
-                    log.d(tag = TAG) { "Loaded outgoing ringtone from DB: $string" }
-                } catch (e: Exception) {
-                    log.e(tag = TAG) { "Error loading outgoing ringtone URI: ${e.message}" }
-                }
-            }
-        }
+        globalIncomingRingtone = config?.incomingRingtoneUri
+        globalOutgoingRingtone = config?.outgoingRingtoneUri
+        applyIncomingRingtoneTransient(null)
+        applyOutgoingRingtoneTransient(null)
     }
 
     /**

@@ -5,8 +5,9 @@ import kotlin.concurrent.Volatile
 
 /**
  * Dispatcher del trabajo interno de [com.eddyslarez.kmpsiprtc.KmpSipRtc] y del que entrega sus
- * callbacks (`onComplete`, listeners). Por defecto: `Dispatchers.Main` en Android/iOS y
- * `Dispatchers.Default` en escritorio, para no ocupar el hilo de eventos de Swing.
+ * callbacks (`onComplete`, listeners). Por defecto `Dispatchers.Main` en todas las plataformas,
+ * como la versión original (en escritorio, el hilo de eventos de Swing; sin
+ * kotlinx-coroutines-swing, `Dispatchers.Default`).
  *
  * Se lee al crear la instancia: hay que fijarlo antes del primer `KmpSipRtc.getInstance()`.
  */
@@ -20,5 +21,15 @@ object KmpSipRtcThreading {
 
 internal expect fun platformDefaultSipDispatcher(): CoroutineDispatcher
 
-/** `true` donde los gestores de registro y reconexión comparten el NetworkManager del núcleo. */
+/** `true` donde el guardián de registro comparte el NetworkManager del núcleo. */
 internal expect fun platformSharesNetworkManager(): Boolean
+
+/** `true` donde `SipCoreManager.dispose()` también libera el motor WebRTC. */
+internal expect fun platformReleasesWebRtcOnDispose(): Boolean
+
+/**
+ * `true` donde el motor WebRTC de las llamadas se crea al arrancar el núcleo SIP. En escritorio es
+ * `false`: la factoría y el módulo de audio nacen con cada llamada, fuera del hilo de la interfaz, y
+ * se liberan al terminar la última.
+ */
+internal expect fun platformCreatesCallMediaAtStartup(): Boolean

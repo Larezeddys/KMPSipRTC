@@ -105,7 +105,9 @@ class RegistrationGuardianManager(
         }
 
         try {
-            val dbAccounts = databaseManager.getRegisteredSipAccounts().first()
+            val dbAccounts = sipCoreManager.requestedAccounts.recoverable(
+                databaseManager.getRegisteredSipAccounts().first()
+            )
             dbAccounts.forEach { dbAccount ->
                 val accountKey = "${dbAccount.username}@${dbAccount.domain}"
                 if (!accounts.containsKey(accountKey)) {
@@ -216,7 +218,11 @@ class RegistrationGuardianManager(
     ) {
         var attemptNumber = retryCounters.get(accountKey) ?: 0
 
-        while (isActive && !accountInfo.isRegistered.value) {
+        while (
+            isActive &&
+            !accountInfo.isRegistered.value &&
+            sipCoreManager.requestedAccounts.isRequested(accountKey)
+        ) {
             attemptNumber++
             retryCounters.put(accountKey, attemptNumber)
             lastRetryTimestamp.put(accountKey, Clock.System.now().toEpochMilliseconds())
@@ -425,7 +431,9 @@ class RegistrationGuardianManager(
             delay(2000)
             try {
                 log.d(tag = TAG) { "ðŸ” Starting initial account recovery from database..." }
-                val dbAccounts = databaseManager.getRegisteredSipAccounts().first()
+                val dbAccounts = sipCoreManager.requestedAccounts.recoverable(
+                    databaseManager.getRegisteredSipAccounts().first()
+                )
                 log.d(tag = TAG) { "Found ${dbAccounts.size} accounts in database" }
 
                 dbAccounts.forEach { dbAccount ->

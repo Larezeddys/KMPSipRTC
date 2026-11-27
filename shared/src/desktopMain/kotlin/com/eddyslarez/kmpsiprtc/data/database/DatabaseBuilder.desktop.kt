@@ -19,5 +19,11 @@ actual fun getDatabaseBuilder(): RoomDatabase.Builder<SipDatabase> {
     val dbFile = DesktopDataDirs.databaseFile()
     return Room.databaseBuilder<SipDatabase>(
         name = dbFile.absolutePath
-    )
+    ).guardedSipDatabase(dbFile.absolutePath, javaDatabaseFiles)
 }
+
+private val javaDatabaseFiles = DatabaseFiles(
+    exists = { File(it).exists() },
+    move = { from, to -> File(from).renameTo(File(to)) },
+    copy = { from, to -> runCatching { File(from).copyTo(File(to), overwrite = false) }.isSuccess },
+)

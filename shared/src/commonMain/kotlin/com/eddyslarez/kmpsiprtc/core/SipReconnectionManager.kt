@@ -256,7 +256,9 @@ class SipReconnectionManager(
         return try {
             val attempt = accountRecoveryAttempts.increment()
             withTimeout(ACCOUNT_RECOVERY_TIMEOUT) {
-                val registeredAccounts = DatabaseManager.getInstance().getRegisteredSipAccounts().first()
+                val registeredAccounts = sipCoreManager.requestedAccounts.recoverable(
+                    DatabaseManager.getInstance().getRegisteredSipAccounts().first()
+                )
                 registeredAccounts.mapNotNull { dbAccount ->
                     try {
                         val accountInfo = AccountInfo(
@@ -290,6 +292,7 @@ class SipReconnectionManager(
 
     suspend fun reconnectAccountWithRetry(accountInfo: AccountInfo): Boolean {
         val accountKey = "${accountInfo.username}@${accountInfo.domain}"
+        if (!sipCoreManager.requestedAccounts.isRequested(accountKey)) return false
         if (!networkManager.isNetworkAvailable()) return false
 
         var attempts = reconnectionAttempts[accountKey] ?: 0

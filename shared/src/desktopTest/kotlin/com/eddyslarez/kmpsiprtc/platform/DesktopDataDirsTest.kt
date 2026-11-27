@@ -45,18 +45,15 @@ class DesktopDataDirsTest {
     }
 
     @Test
-    fun databaseGroupIsMovedOnce() = withTempDir { root ->
+    fun legacyDatabaseIsUsedInPlaceWithItsWal() = withTempDir { root ->
         val legacy = File(root, "legacy/sip_database.db").apply { parentFile.mkdirs(); writeText("db") }
-        File(legacy.path + "-wal").writeText("wal")
+        val wal = File(legacy.path + "-wal").apply { writeText("wal") }
         val target = File(root, "new/sip_database.db")
 
-        val result = DesktopDataDirs.migrateFileGroup(legacy, target, listOf("", "-wal", "-shm"))
-
-        assertEquals(target, result)
-        assertEquals("db", target.readText())
-        assertEquals("wal", File(target.path + "-wal").readText())
-        assertFalse(legacy.exists())
-        assertEquals(target, DesktopDataDirs.migrateFileGroup(legacy, target, listOf("")))
+        assertEquals(legacy, DesktopDataDirs.chooseLocation(legacy, target))
+        assertEquals("db", legacy.readText())
+        assertEquals("wal", wal.readText())
+        assertFalse(target.exists())
     }
 
     @Test
@@ -64,20 +61,34 @@ class DesktopDataDirsTest {
         val legacy = File(root, "legacy/sip_database.db").apply { parentFile.mkdirs(); writeText("old") }
         val target = File(root, "new/sip_database.db").apply { parentFile.mkdirs(); writeText("new") }
 
-        assertEquals(target, DesktopDataDirs.migrateFileGroup(legacy, target, listOf("")))
+        assertEquals(target, DesktopDataDirs.chooseLocation(legacy, target))
         assertTrue(legacy.exists())
-        assertEquals("new", target.readText())
     }
 
     @Test
-    fun directoryIsMoved() = withTempDir { root ->
-        val legacy = File(root, "CallRecordings").apply { mkdirs() }
-        File(legacy, "a.wav").writeText("x")
-        val target = File(root, "app/recordings")
+    fun newInstallUsesTarget() = withTempDir { root ->
+        val legacy = File(root, ".mcn-softphone/matrix")
+        val target = File(root, "app/matrix")
 
-        assertEquals(target, DesktopDataDirs.migrateDirectory(legacy, target))
-        assertTrue(File(target, "a.wav").exists())
-        assertFalse(legacy.exists())
+        assertEquals(target, DesktopDataDirs.chooseLocation(legacy, target))
+    }
+
+    @Test
+    fun legacyMatrixStoreBeatsEmptyTargetFolder() = withTempDir { root ->
+        val legacy = File(root, ".mcn-softphone/matrix").apply { mkdirs() }
+        File(legacy, "last_user").writeText("@ana:mcn.ru")
+        val target = File(root, "app/matrix").apply { mkdirs() }
+
+        assertEquals(legacy, DesktopDataDirs.chooseLocation(legacy, target))
+        assertTrue(File(legacy, "last_user").exists())
+    }
+
+    @Test
+    fun emptyLegacyFolderIsIgnored() = withTempDir { root ->
+        val legacy = File(root, ".mcn-softphone/matrix").apply { mkdirs() }
+        val target = File(root, "app/matrix")
+
+        assertEquals(target, DesktopDataDirs.chooseLocation(legacy, target))
     }
 
     private fun withTempDir(block: (File) -> Unit) {

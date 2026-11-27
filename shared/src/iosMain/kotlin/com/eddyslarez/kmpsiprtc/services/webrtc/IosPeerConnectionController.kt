@@ -7,6 +7,7 @@ import com.eddyslarez.kmpsiprtc.platform.log
 import com.eddyslarez.kmpsiprtc.services.audio.AudioCaptureCallback
 import com.eddyslarez.kmpsiprtc.services.audio.AudioStreamListener
 import com.eddyslarez.kmpsiprtc.services.audio.AudioTrackCapture
+import com.eddyslarez.kmpsiprtc.services.audio.IosCallAudioSession
 import com.eddyslarez.kmpsiprtc.services.audio.createRemoteAudioCapture
 import com.eddyslarez.kmpsiprtc.services.recording.CallRecorder
 import com.eddyslarez.kmpsiprtc.services.recording.createCallRecorder
@@ -89,7 +90,7 @@ class IosPeerConnectionController(
             microphonePermissionGranted = granted
             if (granted) {
                 CoroutineScope(Dispatchers.Main).launch {
-                    configureAudioSession()
+                    if (!IosCallAudioSession.isSystemManaged) configureAudioSession()
                     initializePeerConnection()
                     log.d(TAG) { "✅ PeerConnectionController initialized" }
                 }
@@ -106,35 +107,14 @@ class IosPeerConnectionController(
         }
     }
 
-    @OptIn(ExperimentalForeignApi::class)
+    /**
+     * Con CallKit solo fija categoría y modo: activar aquí (al crear la oferta o la respuesta)
+     * adelantaba la unidad de audio a CallKit y dejaba muda la llamada contestada en bloqueo.
+     */
     private fun configureAudioSession(): Boolean {
-        return try {
-            val audioSession = AVAudioSession.sharedInstance()
-
-            // Reaplicar SIEMPRE la categoria con opciones VoIP. Si solo se hiciera
-            // cuando category != PlayAndRecord, una configuracion previa (p.ej. el
-            // AppDelegate fijando PlayAndRecord con .mixWithOthers al arranque)
-            // dejaria opciones erroneas bajo la unidad de audio -> audio muerto.
-            val success1 = audioSession.setCategory(
-                AVAudioSessionCategoryPlayAndRecord,
-                AVAudioSessionCategoryOptionAllowBluetooth,
-                null
-            )
-            if (!success1) return false
-
-            val success2 = audioSession.setMode(AVAudioSessionModeVoiceChat, null)
-            if (!success2) return false
-
-            val success3 = audioSession.setActive(true, 0u, null)
-            if (!success3) return false
-
-            audioSessionConfigured = true
-            log.d(TAG) { "✅ Audio session configured" }
-            true
-        } catch (e: Exception) {
-            log.e(TAG) { "Error configuring audio session: ${e.message}" }
-            false
-        }
+        val ok = IosCallAudioSession.prepareForCall()
+        if (ok) audioSessionConfigured = true
+        return ok
     }
 
     // ==================== PEER CONNECTION ====================

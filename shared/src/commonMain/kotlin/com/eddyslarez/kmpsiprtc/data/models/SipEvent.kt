@@ -175,6 +175,13 @@ sealed class SipEvent {
         val error: SipEngineInitError,
         override val timestamp: Long = currentTimeMs()
     ) : SipEvent()
+
+    /** Ver [SipStoredCredentialError]: la app debe volver a pedir la contraseña de la cuenta. */
+    data class StoredCredentialUnreadable(
+        val username: String,
+        val domain: String,
+        override val timestamp: Long = currentTimeMs()
+    ) : SipEvent()
 }
 
 /**

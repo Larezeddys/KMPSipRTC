@@ -45,15 +45,8 @@ class IosAudioTrackCapture(
 
     private fun setupAudioTap() {
         try {
-            val audioSession = AVAudioSession.sharedInstance()
-
-            // Configurar para captura de audio de comunicación
-            audioSession.setCategory(
-                AVAudioSessionCategoryPlayAndRecord,
-                AVAudioSessionCategoryOptionAllowBluetooth,
-                null
-            )
-            audioSession.setActive(true, null)
+            // Misma categoría y opciones que la llamada: no se rompe el Bluetooth ni el modo voz.
+            IosCallAudioSession.prepareForCall()
 
             audioEngine = AVAudioEngine()
 

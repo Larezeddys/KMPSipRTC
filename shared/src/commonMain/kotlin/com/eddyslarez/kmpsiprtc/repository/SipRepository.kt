@@ -13,6 +13,7 @@ import com.eddyslarez.kmpsiprtc.data.models.CallErrorReason
 import com.eddyslarez.kmpsiprtc.data.models.CallState
 import com.eddyslarez.kmpsiprtc.data.models.CallTypes
 import com.eddyslarez.kmpsiprtc.data.models.RegistrationState
+import com.eddyslarez.kmpsiprtc.data.models.SipStoredCredentialErrors
 import com.eddyslarez.kmpsiprtc.data.security.SecretProtector
 import com.eddyslarez.kmpsiprtc.utils.generateId
 import kotlinx.coroutines.flow.map
@@ -128,8 +129,15 @@ class SipRepository(private val database: SipDatabase) {
         return stored.withRevealedPassword()
     }
 
-    private fun SipAccountEntity.withRevealedPassword(): SipAccountEntity =
-        if (password.isEmpty()) this else copy(password = SecretProtector.reveal(password))
+    // Un valor cifrado nunca guarda un texto vacío: vacío al revelarlo significa clave perdida o dañada.
+    private fun SipAccountEntity.withRevealedPassword(): SipAccountEntity {
+        if (password.isEmpty()) return this
+        val revealed = SecretProtector.reveal(password)
+        if (revealed.isEmpty() && SecretProtector.isProtected(password)) {
+            SipStoredCredentialErrors.report(username, domain)
+        }
+        return copy(password = revealed)
+    }
 
     @OptIn(ExperimentalTime::class)
     suspend fun createOrUpdateAccount(
@@ -142,7 +150,8 @@ class SipRepository(private val database: SipDatabase) {
         incomingRingtoneUri: String? = null,
         outgoingRingtoneUri: String? = null
     ): SipAccountEntity {
-        val existingAccount = getAccountByCredentials(username, domain)
+        // Sin revelar: la contraseña guardada se sustituye y una ilegible no debe notificarse aquí.
+        val existingAccount = sipAccountDao.getAccountByCredentials(username, domain)
 
         val account = if (existingAccount != null) {
             existingAccount.copy(
@@ -169,6 +178,7 @@ class SipRepository(private val database: SipDatabase) {
         }
 
         sipAccountDao.insertAccount(account.copy(password = SecretProtector.protect(account.password)))
+        if (account.password.isNotEmpty()) SipStoredCredentialErrors.resolve(username, domain)
         return account
     }
 

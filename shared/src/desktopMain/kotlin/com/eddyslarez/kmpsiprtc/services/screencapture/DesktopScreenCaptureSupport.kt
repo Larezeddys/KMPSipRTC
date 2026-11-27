@@ -1,5 +1,6 @@
 package com.eddyslarez.kmpsiprtc.services.screencapture
 
+import com.eddyslarez.kmpsiprtc.platform.log
 import java.io.File
 
 /**
@@ -29,28 +30,31 @@ object DesktopScreenCaptureSupport {
         !System.getenv("WAYLAND_DISPLAY").isNullOrBlank() ||
             System.getenv("XDG_SESSION_TYPE").equals("wayland", ignoreCase = true)
 
+    // Igual que la versión original: ampliar la detección hacía elegir el portal en equipos X11 donde
+    // el capturador nativo sí funciona y el portal no llega a arrancar.
     fun isPortalAvailable(): Boolean {
         if (!isLinux()) return false
-        val runtimeDir = System.getenv("XDG_RUNTIME_DIR")?.takeIf { it.isNotBlank() }
+        val runtimeDir = System.getenv("XDG_RUNTIME_DIR") ?: return false
         // El portal habla por el bus de sesión y PipeWire por su socket propio.
         val hasBus = !System.getenv("DBUS_SESSION_BUS_ADDRESS").isNullOrBlank() ||
-            (runtimeDir != null && File(runtimeDir, "bus").exists())
-        return hasBus && hasPipeWireSocket(runtimeDir)
+            File(runtimeDir, "bus").exists()
+        val hasPipeWire = File(runtimeDir, "pipewire-0").exists()
+        return hasBus && hasPipeWire
     }
 
-    // PipeWire puede publicar el socket fuera de XDG_RUNTIME_DIR o con otro nombre.
-    private fun hasPipeWireSocket(runtimeDir: String?): Boolean {
-        if (!System.getenv("PIPEWIRE_REMOTE").isNullOrBlank()) return true
-        val dirs = listOfNotNull(System.getenv("PIPEWIRE_RUNTIME_DIR")?.takeIf { it.isNotBlank() }, runtimeDir)
-        return dirs.any { dir -> File(dir, "pipewire-0").exists() || File(dir, "pipewire-0-manager").exists() }
-    }
+    fun isGStreamerAvailable(): Boolean = gstreamerAvailable
 
-    // Sin inicializar la clase: su inicializador estático carga la librería nativa y un
-    // fallo ahí no significa que falte el jar.
-    fun isGStreamerAvailable(): Boolean = runCatching {
-        Class.forName("org.freedesktop.gstreamer.Gst", false, DesktopScreenCaptureSupport::class.java.classLoader)
-        true
-    }.getOrDefault(false)
+    // Inicializa la clase a propósito, como la versión original: si las librerías nativas de
+    // GStreamer no cargan, el portal no puede funcionar y en X11 se usa el capturador nativo.
+    private val gstreamerAvailable: Boolean by lazy {
+        try {
+            Class.forName("org.freedesktop.gstreamer.Gst")
+            true
+        } catch (t: Throwable) {
+            log.w(tag = "DesktopScreenCapture") { "GStreamer no disponible: ${t::class.simpleName}: ${t.message}" }
+            false
+        }
+    }
 
     fun backend(): Backend {
         val forced = System.getProperty("mcn.screenshare.backend")?.lowercase()

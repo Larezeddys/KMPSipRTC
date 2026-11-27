@@ -18,7 +18,7 @@ import com.eddyslarez.kmpsiprtc.data.database.entities.*
         CallStateHistoryEntity::class,
         AppConfigEntity::class
     ],
-    version = 2,
+    version = SIP_DATABASE_VERSION,
     exportSchema = true
 )
 @TypeConverters(DatabaseConverters::class)

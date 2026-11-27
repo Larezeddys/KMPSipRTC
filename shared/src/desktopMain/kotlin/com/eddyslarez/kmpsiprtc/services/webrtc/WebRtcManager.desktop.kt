@@ -14,6 +14,9 @@ import com.eddyslarez.kmpsiprtc.services.screencapture.DesktopScreenCaptureSuppo
 import com.eddyslarez.kmpsiprtc.services.screencapture.DesktopShareSources
 import com.eddyslarez.kmpsiprtc.services.audio.AudioStreamListener
 import com.eddyslarez.kmpsiprtc.services.audio.DesktopAudioController
+import com.eddyslarez.kmpsiprtc.services.audio.DesktopAudioDevices
+import com.eddyslarez.kmpsiprtc.services.audio.DesktopAudioLifecycle
+import com.eddyslarez.kmpsiprtc.services.audio.DesktopAudioLog
 import dev.onvoid.webrtc.media.video.VideoDevice
 import dev.onvoid.webrtc.media.video.VideoTrack
 import dev.onvoid.webrtc.media.video.desktop.ScreenCapturer
@@ -24,7 +27,15 @@ import kotlinx.coroutines.flow.StateFlow
 actual fun createWebRtcManager(): WebRtcManager = DesktopWebRtcManager()
 
 
-class DesktopWebRtcManager : WebRtcManager {
+/**
+ * @param owner nombre del módulo de audio en el log `[AudioLifecycle]`.
+ * @param sendsAudio `false` si solo recibe audio (suscriptor de la conferencia): no abre el
+ *   micrófono ni aplica la entrada elegida.
+ */
+class DesktopWebRtcManager(
+    private val owner: String = "call",
+    private val sendsAudio: Boolean = true,
+) : WebRtcManager {
     private val TAG = "DesktopWebRtcManager"
     private val coroutineScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
@@ -34,6 +45,7 @@ class DesktopWebRtcManager : WebRtcManager {
 
     // State
     private val _isInitialized = MutableStateFlow(false)
+    @Volatile
     private var webRtcEventListener: WebRtcEventListener? = null
 
     @Volatile
@@ -66,7 +78,9 @@ class DesktopWebRtcManager : WebRtcManager {
             },
             onRemoteAudioTrack = {
                 webRtcEventListener?.onRemoteAudioTrack()
-            }
+            },
+            owner = owner,
+            sendsAudio = sendsAudio,
         )
         try {
             controller.initialize()
@@ -85,10 +99,14 @@ class DesktopWebRtcManager : WebRtcManager {
                 audioDeviceModule = controller.getAudioDeviceModule(),
                 onDeviceChanged = { device ->
                     webRtcEventListener?.onAudioDeviceChanged(device)
-                }
+                },
+                captureActive = { controller.isSendingMicrophone() }
             )
             audioController.initialize()
-            audioController.restorePreferences(preferredInputId, preferredOutputId)
+            audioController.restorePreferences(
+                if (sendsAudio) DesktopAudioDevices.selectedInputId ?: preferredInputId else null,
+                DesktopAudioDevices.selectedOutputId ?: preferredOutputId
+            )
         } catch (t: Throwable) {
             log.e(TAG) { "Audio device controller failed: ${t::class.simpleName}: ${t.message}" }
         }
@@ -262,7 +280,8 @@ class DesktopWebRtcManager : WebRtcManager {
             peerConnectionController.createNewPeerConnection()
         }
 
-        if (::audioController.isInitialized) audioController.startForCall()
+        startAudioForCall()
+        DesktopAudioLifecycle.snapshot("call-start", owner)
         return peerConnectionController.createOffer()
     }
 
@@ -274,7 +293,8 @@ class DesktopWebRtcManager : WebRtcManager {
             peerConnectionController.createNewPeerConnection()
         }
 
-        if (::audioController.isInitialized) audioController.startForCall()
+        startAudioForCall()
+        DesktopAudioLifecycle.snapshot("call-start", owner)
         return peerConnectionController.createAnswer(offerSdp)
     }
 
@@ -314,8 +334,15 @@ class DesktopWebRtcManager : WebRtcManager {
         }
     }
 
+    /**
+     * Como la versión original: al terminar la llamada se liberan factoría y ADM, y la siguiente
+     * llamada parte de un ADM nuevo que sigue al dispositivo por defecto del sistema (o al elegido).
+     * Conservarlos entre llamadas arrastraba el índice de dispositivo fijado en el ADM de Windows,
+     * que deja de corresponder al mismo micrófono al conectar o desconectar auriculares.
+     */
     override fun releaseCallResources() {
-        closePeerConnection()
+        dispose()
+        DesktopAudioLifecycle.snapshot("call-end", owner)
     }
 
     @Synchronized
@@ -470,31 +497,56 @@ class DesktopWebRtcManager : WebRtcManager {
 
     override fun selectAudioOutputDeviceByName(deviceName: String): Boolean = selectOutput(deviceName)
 
-    override fun selectAudioInputDeviceById(deviceId: String): Boolean = selectInput(deviceId)
-
-    override fun selectAudioOutputDeviceById(deviceId: String): Boolean = selectOutput(deviceId)
 
     /** Dispositivos de la sesión con id estable; se actualiza al conectar o desconectar hardware. */
     fun audioDevicesFlow(): StateFlow<List<AudioDevice>>? =
         if (::audioController.isInitialized) audioController.availableDevices else null
 
+    override fun selectAudioInputDeviceById(deviceId: String): Boolean {
+        DesktopAudioDevices.selectedInputId = deviceId
+        return selectInput(deviceId)
+    }
+
+    override fun selectAudioOutputDeviceById(deviceId: String): Boolean {
+        DesktopAudioDevices.selectedOutputId = deviceId
+        return selectOutput(deviceId)
+    }
+
+    /** Vuelve al micrófono predeterminado del sistema en este gestor. */
+    fun useSystemDefaultInput() {
+        preferredInputId = null
+        if (::audioController.isInitialized) audioController.useSystemDefaultInput()
+    }
+
+    /** Vuelve a la salida predeterminada del sistema en este gestor. */
+    fun useSystemDefaultOutput() {
+        preferredOutputId = null
+        if (::audioController.isInitialized) audioController.useSystemDefaultOutput()
+    }
+
+    /** Aplica [DesktopAudioDevices.selectedInputId]/[DesktopAudioDevices.selectedOutputId] si hay. */
+    fun applySharedAudioSelection() {
+        if (sendsAudio) DesktopAudioDevices.selectedInputId?.let { selectInput(it) }
+        DesktopAudioDevices.selectedOutputId?.let { selectOutput(it) }
+    }
+
+    /** Micrófono fijado en el ADM, o `null` si sigue al predeterminado del sistema. */
+    fun getPinnedInputDevice(): AudioDevice? =
+        if (::audioController.isInitialized) audioController.getPinnedInputDevice() else null
+
     private fun selectInput(query: String): Boolean {
-        if (!::audioController.isInitialized) {
-            preferredInputId = query
-            return false
-        }
+        preferredInputId = query
+        if (!::audioController.isInitialized) return false
         val ok = audioController.selectInputByQuery(query)
-        if (ok) preferredInputId = audioController.preferredInputId
+        preferredInputId = audioController.preferredInputId ?: query
         return ok
     }
 
     private fun selectOutput(query: String): Boolean {
-        if (!::audioController.isInitialized) {
-            preferredOutputId = query
-            return false
-        }
+        preferredOutputId = query
+        if (!::audioController.isInitialized) return false
         val ok = audioController.selectOutputByQuery(query)
-        if (ok) preferredOutputId = audioController.preferredOutputId
+        preferredOutputId = audioController.preferredOutputId ?: query
         return ok
     }
 
@@ -515,8 +567,16 @@ class DesktopWebRtcManager : WebRtcManager {
     }
 
     override fun prepareAudioForCall() {
-        if (::audioController.isInitialized) {
+        startAudioForCall()
+    }
+
+    /** El enrutado no debe impedir la llamada: sin él se usa el dispositivo por defecto del ADM. */
+    private fun startAudioForCall() {
+        if (!::audioController.isInitialized) return
+        try {
             audioController.startForCall()
+        } catch (e: Exception) {
+            DesktopAudioLog.info("call-start audio routing FAILED: ${e::class.simpleName}: ${e.message}")
         }
     }
 

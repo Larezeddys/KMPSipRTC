@@ -7,6 +7,8 @@ import com.eddyslarez.kmpsiprtc.platform.log
 import com.eddyslarez.kmpsiprtc.services.audio.AudioCaptureCallback
 import com.eddyslarez.kmpsiprtc.services.audio.AudioStreamListener
 import com.eddyslarez.kmpsiprtc.services.audio.AudioTrackCapture
+import com.eddyslarez.kmpsiprtc.services.audio.DesktopAudioLifecycle
+import com.eddyslarez.kmpsiprtc.services.audio.DesktopAudioLog
 import com.eddyslarez.kmpsiprtc.services.audio.createRemoteAudioCapture
 import com.eddyslarez.kmpsiprtc.services.recording.CallRecorder
 import com.eddyslarez.kmpsiprtc.services.recording.DesktopCallRecorder
@@ -49,13 +51,22 @@ object LocalTrackIds {
     const val INJECTION = "injection0"
 }
 
+/**
+ * @param owner quién usa el módulo de audio en el log `[AudioLifecycle]` (llamada, publicador o
+ *   suscriptor de la conferencia).
+ * @param sendsAudio `false` para una conexión que solo recibe (suscriptor de LiveKit): sin fuente de
+ *   micrófono, la factoría nunca abre la captura.
+ */
 class DesktopPeerConnectionController(
     private val onIceCandidate: (String, String, Int) -> Unit,
     private val onConnectionStateChange: (WebRtcConnectionState) -> Unit,
-    private val onRemoteAudioTrack: () -> Unit
+    private val onRemoteAudioTrack: () -> Unit,
+    private val owner: String = "call",
+    private val sendsAudio: Boolean = true,
 ) {
     private val TAG = "DesktopPeerConnectionController"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var moduleId = 0
 
     // WebRTC components
     private var peerConnectionFactory: PeerConnectionFactory? = null
@@ -196,12 +207,14 @@ class DesktopPeerConnectionController(
             val adm = AudioDeviceModule(audioLayer)
             audioDeviceModule = adm
             peerConnectionFactory = PeerConnectionFactory(adm, null)
+            moduleId = DesktopAudioLifecycle.moduleCreated(owner, " layer=$audioLayer sendsAudio=$sendsAudio")
 
             log.d(TAG) { "✅ PeerConnectionController initialized (audioLayer=$audioLayer)" }
+            DesktopAudioLog.info("WebRTC audio module created (audioLayer=$audioLayer, os=${System.getProperty("os.name")})")
         } catch (t: Throwable) {
             log.e(TAG) { "Error initializing WebRTC: ${t::class.simpleName}: ${t.message}" }
-            runCatching { peerConnectionFactory?.dispose() }
-            runCatching { audioDeviceModule?.dispose() }
+            warnOnFailure("dispose factory") { peerConnectionFactory?.dispose() }
+            warnOnFailure("dispose audio module") { audioDeviceModule?.dispose() }
             peerConnectionFactory = null
             audioDeviceModule = null
             throw t
@@ -251,7 +264,11 @@ class DesktopPeerConnectionController(
                 createPeerConnectionObserver()
             )
 
-            addLocalAudioTrack()
+            if (sendsAudio) {
+                addLocalAudioTrack()
+            } else {
+                DesktopAudioLifecycle.microphone(moduleId, owner, "not opened (receive-only)")
+            }
 
             log.d(TAG) { "✅ New PeerConnection created" }
         } catch (e: Exception) {
@@ -365,14 +382,20 @@ class DesktopPeerConnectionController(
             val pc = peerConnection ?: return
 
             val audioOptions = AudioOptions().apply {
-                echoCancellation = true
+                echoCancellation = !isWindowsHost()
                 noiseSuppression = true
                 autoGainControl = true
                 highpassFilter = true
             }
+            DesktopAudioLog.info(
+                "local microphone track: echoCancellation=${audioOptions.echoCancellation} " +
+                    "noiseSuppression=${audioOptions.noiseSuppression} autoGainControl=${audioOptions.autoGainControl} " +
+                    "highpassFilter=${audioOptions.highpassFilter} muted=$isMuted"
+            )
 
             val audioSource = factory.createAudioSource(audioOptions)
             localAudioSource = audioSource
+            DesktopAudioLifecycle.microphone(moduleId, owner, "source created (capture opens)")
             localAudioTrack = factory.createAudioTrack(LocalTrackIds.AUDIO, audioSource)
             // Un MediaStreamTrack nace HABILITADO. Si ya se pidio silencio antes de que existiera
             // -que es lo normal: se entra a la conferencia en mute y el PeerConnection no se crea
@@ -420,13 +443,38 @@ class DesktopPeerConnectionController(
 
     fun isDeviceCaptureSuspended(): Boolean = deviceCaptureSuspended
 
+    /** `true` si esta conexión envía la pista del micrófono (negociada como sendrecv o sendonly). */
+    fun isSendingMicrophone(): Boolean {
+        if (deviceCaptureSuspended) return false
+        val pc = peerConnection ?: return false
+        return runCatching {
+            pc.transceivers.orEmpty().any { transceiver ->
+                !transceiver.stopped() &&
+                    transceiver.sender?.track?.kind == MediaStreamTrack.AUDIO_TRACK_KIND &&
+                    (transceiver.currentDirection == RTCRtpTransceiverDirection.SEND_RECV ||
+                        transceiver.currentDirection == RTCRtpTransceiverDirection.SEND_ONLY)
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * En Windows el ADM de WebRTC ofrece el cancelador de eco del sistema (DMO «Voice Capture DSP»).
+     * Con `echoCancellation = true` WebRTC lo activa y la captura deja de ir por WASAPI directo para
+     * pasar por ese DMO, que con auriculares, Bluetooth o USB puede entregar silencio y, si falla una
+     * lectura, detiene la captura hasta la siguiente llamada. La versión original no pedía cancelación
+     * de eco y capturaba por WASAPI directo; en Windows se mantiene así. En Linux y macOS el ADM no
+     * tiene cancelador propio y se usa el de software de WebRTC.
+     */
+    private fun isWindowsHost(): Boolean =
+        System.getProperty("os.name").orEmpty().lowercase().contains("win")
+
     private fun ensureInjectionFactory(): PeerConnectionFactory {
         injectionFactory?.let { return it }
         val module = HeadlessAudioDeviceModule()
         val factory = try {
             PeerConnectionFactory(module)
         } catch (t: Throwable) {
-            runCatching { module.dispose() }
+            warnOnFailure("dispose injection audio module") { module.dispose() }
             throw t
         }
         injectionAudioModule = module
@@ -468,11 +516,11 @@ class DesktopPeerConnectionController(
                 customAudioSource = null
                 injectionAudioTrack = null
             }
-            localAudioTrack?.let { mic -> runCatching { sender.replaceTrack(mic) } }
+            localAudioTrack?.let { mic -> warnOnFailure("restore microphone track") { sender.replaceTrack(mic) } }
             resumeDeviceCapture()
-            runCatching { localAudioTrack?.setEnabled(false) }
-            runCatching { track?.dispose() }
-            runCatching { source?.dispose() }
+            warnOnFailure("disable microphone track") { localAudioTrack?.setEnabled(false) }
+            warnOnFailure("dispose injection track") { track?.dispose() }
+            warnOnFailure("dispose injection source") { source?.dispose() }
         }
     }
 
@@ -493,11 +541,11 @@ class DesktopPeerConnectionController(
             runCatching { sender.replaceTrack(mic) }
                 .onFailure { log.e(TAG) { "Error restoring microphone track: ${it.message}" } }
         }
-        runCatching { mic?.setEnabled(!isMuted) }
+        warnOnFailure("enable microphone track") { mic?.setEnabled(!isMuted) }
         resumeDeviceCapture()
 
-        runCatching { released.first?.dispose() }
-        runCatching { released.second?.dispose() }
+        warnOnFailure("dispose injection track") { released.first?.dispose() }
+        warnOnFailure("dispose injection source") { released.second?.dispose() }
         log.d(TAG) { "Local audio injection deactivated - mic restored" }
     }
 
@@ -505,6 +553,7 @@ class DesktopPeerConnectionController(
         val adm = audioDeviceModule ?: return
         adm.stopRecording()
         deviceCaptureSuspended = true
+        DesktopAudioLog.info("ADM recording stopped: translation injection active")
     }
 
     /**
@@ -514,7 +563,7 @@ class DesktopPeerConnectionController(
      */
     private fun reassertCaptureSuspension() {
         if (!deviceCaptureSuspended) return
-        runCatching { audioDeviceModule?.stopRecording() }
+        warnOnFailure("stop ADM recording") { audioDeviceModule?.stopRecording() }
     }
 
     private fun resumeDeviceCapture() {
@@ -524,7 +573,8 @@ class DesktopPeerConnectionController(
         runCatching {
             adm.initRecording()
             adm.startRecording()
-        }.onFailure { log.e(TAG) { "Error restarting microphone capture: ${it.message}" } }
+        }.onSuccess { DesktopAudioLog.info("ADM recording restarted: translation injection ended") }
+            .onFailure { log.e(TAG) { "Error restarting microphone capture: ${it.message}" } }
     }
 
     /**
@@ -600,7 +650,11 @@ class DesktopPeerConnectionController(
         injectionScheduler = null
         if (scheduler != null) {
             scheduler.shutdownNow()
-            runCatching { scheduler.awaitTermination(200, TimeUnit.MILLISECONDS) }
+            try {
+                scheduler.awaitTermination(200, TimeUnit.MILLISECONDS)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
         injectionFrameQueue.clear()
     }
@@ -625,7 +679,7 @@ class DesktopPeerConnectionController(
                 val pc = peerConnection
                     ?: throw IllegalStateException("PeerConnection not initialized")
 
-                if (localAudioTrack == null) {
+                if (localAudioTrack == null && sendsAudio) {
                     addLocalAudioTrack()
                 }
 
@@ -916,9 +970,7 @@ class DesktopPeerConnectionController(
         log.d(TAG) { "Stopping audio streaming" }
         callRecorder.stopStreaming()
         // Restaurar estado del track remoto
-        runCatching {
-            remoteAudioTrack?.setEnabled(remoteAudioEnabled)
-        }
+        warnOnFailure("restore remote track state") { remoteAudioTrack?.setEnabled(remoteAudioEnabled) }
         if (!callRecorder.isRecording()) {
             remoteAudioCapture?.stopCapture()
         }
@@ -1186,9 +1238,9 @@ class DesktopPeerConnectionController(
             log.d(TAG) { "✅ Screen share por portal iniciado (node ${session.nodeId})" }
             track
         } catch (e: Throwable) {
-            runCatching { capture?.stop() }
-            runCatching { session?.close() }
-            runCatching { source?.dispose() }
+            warnOnFailure("stop PipeWire capture") { capture?.stop() }
+            warnOnFailure("close portal session") { session?.close() }
+            warnOnFailure("dispose screen source") { source?.dispose() }
             portalSession = null
             pipeWireCapture = null
             screenCustomSource = null
@@ -1251,14 +1303,14 @@ class DesktopPeerConnectionController(
         removeLocalScreenShareTrack()
         removeLocalVideoTrack()
 
-        runCatching { remoteAudioCapture?.stopCapture() }
+        warnOnFailure("stop remote audio capture") { remoteAudioCapture?.stopCapture() }
         remoteAudioCapture = null
 
-        runCatching { localAudioTrack?.setEnabled(false) }
+        warnOnFailure("disable microphone track") { localAudioTrack?.setEnabled(false) }
 
         try {
             peerConnection?.senders?.forEach { sender ->
-                runCatching { peerConnection?.removeTrack(sender) }
+                warnOnFailure("remove sender") { peerConnection?.removeTrack(sender) }
             }
         } catch (e: Throwable) {
             log.w(TAG) { "Error removing senders: ${e.message}" }
@@ -1277,9 +1329,12 @@ class DesktopPeerConnectionController(
         remoteAudioTrack = null
 
         releaseInjectionResources()
-        runCatching { localAudioTrack?.dispose() }
+        warnOnFailure("dispose microphone track") { localAudioTrack?.dispose() }
         localAudioTrack = null
-        runCatching { localAudioSource?.dispose() }
+        localAudioSource?.let { source ->
+            warnOnFailure("dispose microphone source") { source.dispose() }
+            DesktopAudioLifecycle.microphone(moduleId, owner, "source released")
+        }
         localAudioSource = null
 
         currentConnectionState = WebRtcConnectionState.DISCONNECTED
@@ -1302,8 +1357,8 @@ class DesktopPeerConnectionController(
         }
         deviceCaptureSuspended = false
 
-        runCatching { released.first?.dispose() }
-        runCatching { released.second?.dispose() }
+        warnOnFailure("dispose injection track") { released.first?.dispose() }
+        warnOnFailure("dispose injection source") { released.second?.dispose() }
     }
 
     /** Libera todo: conexión, factoría y ADM. La instancia no se reutiliza después. */
@@ -1312,9 +1367,9 @@ class DesktopPeerConnectionController(
 
         closePeerConnection()
 
-        runCatching { injectionFactory?.dispose() }
+        warnOnFailure("dispose injection factory") { injectionFactory?.dispose() }
         injectionFactory = null
-        runCatching { injectionAudioModule?.dispose() }
+        warnOnFailure("dispose injection audio module") { injectionAudioModule?.dispose() }
         injectionAudioModule = null
 
         try {
@@ -1329,12 +1384,21 @@ class DesktopPeerConnectionController(
         } catch (e: Throwable) {
             log.w(TAG) { "Error releasing audio module: ${e.message}" }
         }
+        if (audioDeviceModule != null) DesktopAudioLifecycle.moduleDisposed(owner, moduleId)
         audioDeviceModule = null
 
         callRecorder.dispose()
         scope.cancel()
 
         log.d(TAG) { "All resources disposed" }
+    }
+
+    private inline fun warnOnFailure(action: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (t: Throwable) {
+            log.w(TAG) { "$action failed: ${t::class.simpleName}: ${t.message}" }
+        }
     }
 
     fun diagnose(): String {

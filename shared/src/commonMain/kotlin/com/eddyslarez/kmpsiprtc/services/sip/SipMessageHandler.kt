@@ -16,6 +16,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.eddyslarez.kmpsiprtc.utils.generateId
 import com.eddyslarez.kmpsiprtc.platform.log
+import com.eddyslarez.kmpsiprtc.services.calls.CallMediaGate
 import com.eddyslarez.kmpsiprtc.services.calls.CallStateManager
 import com.eddyslarez.kmpsiprtc.services.calls.MultiCallManager
 import com.eddyslarez.kmpsiprtc.services.calls.incomingCallSystemAudio
@@ -26,14 +27,40 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
 
     private val TAG = "SipMessageHandler"
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    internal val mediaGate = CallMediaGate()
 
     /**
      * Maximo de reintentos de autenticacion para evitar loops infinitos.
      * Si el servidor rechaza credenciales N veces seguidas, dejar de intentar.
      */
     private val MAX_AUTH_RETRIES = 3
+    private val REGISTER_WARN_PER_PERIOD = 20
+    internal val registerPacer = RegisterPacer()
+
     private suspend fun sendViaSharedWebSocket(message: String): Boolean {
         return sipCoreManager.sharedWebSocketManager.sendMessage(message)
+    }
+
+    @OptIn(ExperimentalTime::class)
+    private fun admitRegister(accountInfo: AccountInfo, kind: RegisterPacer.Kind, signature: String = ""): Boolean {
+        if (!sipCoreManager.registerPacingEnabled) return true
+        val accountKey = "${accountInfo.username}@${accountInfo.domain}"
+        val now = kotlin.time.Clock.System.now().toEpochMilliseconds()
+        val admission = registerPacer.admit(accountKey, kind, signature, now)
+        admission.report?.let { report ->
+            val line = "[REG-RATE] $accountKey: ${report.sent} REGISTER enviados y ${report.dropped} descartados " +
+                "en ${report.periodMs / 1000}s"
+            if (report.dropped > 0 || report.sent > REGISTER_WARN_PER_PERIOD) {
+                log.w(tag = TAG) { line }
+            } else {
+                log.i(tag = TAG) { line }
+            }
+        }
+        if (admission.verdict == RegisterPacer.Verdict.SEND) return true
+        if (admission.firstDropOfPeriod) {
+            log.w(tag = TAG) { "[REG-RATE] $kind de $accountKey descartado (${admission.verdict}); los siguientes solo se cuentan" }
+        }
+        return false
     }
 
     /**
@@ -104,6 +131,12 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
         val accountKey = "${accountInfo.username}@${accountInfo.domain}"
         val fullResponse = lines.joinToString("\r\n")
         val reason = SipMessageParser.extractStatusReason(fullResponse)
+        registerPacer.onResponse(
+            accountKey,
+            statusCode,
+            SipMessageParser.parseRetryAfter(fullResponse),
+            kotlin.time.Clock.System.now().toEpochMilliseconds()
+        )
 
         when (statusCode) {
             200 -> {
@@ -112,6 +145,12 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
 
                     // Resetear contador de auth retries tras registro exitoso
                     accountInfo.authRetryCount.value = 0
+
+                    // También responde 200 al un-REGISTER de una cuenta retirada: no es un alta.
+                    if (!sipCoreManager.requestedAccounts.isRequested(accountKey)) {
+                        log.w(tag = TAG) { "200 OK de REGISTER ignorado: la app ya no pide registrar $accountKey" }
+                        return@launch
+                    }
 
                     sipCoreManager.handleRegistrationSuccess(accountInfo)
 
@@ -569,7 +608,7 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
             sipCoreManager.notifyCallStateChanged(CallState.ERROR)
 
             // Limpiar recursos
-            cleanupCall(callData)
+            cleanupCall(callData.callId)
         }
     }
 
@@ -601,7 +640,7 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
                 sipCoreManager.notifyCallStateChanged(CallState.ENDED)
 
                 // Limpiar recursos
-                cleanupCall(callData)
+                cleanupCall(callData.callId)
 
                 log.d(tag = TAG) { "Call cancellation completed successfully" }
 
@@ -848,15 +887,8 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
                     try {
                         delay(1200)
 
-                        // Verificar si quedan llamadas activas antes de disponer WebRTC.
-                        // En multi-línea NO se debe disponer WebRTC si otra llamada sigue activa.
-                        val remainingActiveCalls = MultiCallManager.getActiveCalls()
-                        if (remainingActiveCalls.isEmpty()) {
-                            log.d(tag = TAG) { "[BYE] No more active calls — releasing call media" }
-                            sipCoreManager.webRtcManager.releaseCallResources()
+                        if (releaseCallMediaIfIdle(callData.callId, "remote-bye")) {
                             accountInfo.resetCallState()
-                        } else {
-                            log.d(tag = TAG) { "[BYE] ${remainingActiveCalls.size} call(s) still active — keeping WebRTC alive" }
                         }
 
                         log.d(tag = TAG) { "[OK] BYE cleanup completed for ${callData.callId}" }
@@ -1110,9 +1142,9 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
         when (statusCode) {
             200 -> {
                 log.d(tag = TAG) { "BYE confirmed with 200 OK" }
-                accountInfo.currentCallData.value?.let { callData ->
-                    cleanupCall(callData)
-                }
+                val byeCallId = SipMessageParser.extractCallId(lines.joinToString("\r\n"))
+                    .ifEmpty { accountInfo.currentCallData.value?.callId.orEmpty() }
+                if (byeCallId.isNotEmpty()) cleanupCall(byeCallId)
             }
 
             else -> {
@@ -1208,6 +1240,17 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
             // Reenviar request con autenticacion usando el header correcto
             when (method) {
                 "REGISTER" -> {
+                    // El reintento es un alta con Expires > 0 aunque el desafiado fuera un un-REGISTER.
+                    val accountKey = "${accountInfo.username}@${accountInfo.domain}"
+                    if (!sipCoreManager.requestedAccounts.isRequested(accountKey)) {
+                        log.w(tag = TAG) { "Desafío de REGISTER sin responder: la app ya no pide registrar $accountKey" }
+                        return
+                    }
+                    if (!admitRegister(accountInfo, RegisterPacer.Kind.CHALLENGE_RESPONSE)) {
+                        accountInfo.authRetryCount.value = 0
+                        sipCoreManager.handleRegistrationError(accountInfo, "Too many authentication challenges")
+                        return
+                    }
                     val authenticatedRegister = SipMessageBuilder.buildAuthenticatedRegisterMessage(
                         accountInfo = accountInfo,
                         isAppInBackground = accountInfo.registrationUsesPush.value,
@@ -1239,24 +1282,31 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
         }
     }
 
+    /** Libera los medios compartidos solo si no queda otra llamada activa ni en preparación. */
+    private suspend fun releaseCallMediaIfIdle(endedCallId: String, reason: String): Boolean =
+        mediaGate.runIfNoCalls(endedCallId, reason) { sipCoreManager.webRtcManager.releaseCallResources() }
+
     /**
      * Limpia recursos de llamada
      */
-    private fun cleanupCall(callData: CallData) {
+    private fun cleanupCall(callId: String) {
         scope.launch {
             try {
                 // Detener todos los ringtones
                 sipCoreManager.audioManager.stopAllRingtones()
 
-                sipCoreManager.webRtcManager.releaseCallResources()
+                val released = releaseCallMediaIfIdle(callId, "call-cleanup")
 
                 // Limpiar datos de cuenta
-                sipCoreManager.currentAccountInfo?.resetCallState()
+                val account = sipCoreManager.currentAccountInfo
+                if (released || account?.currentCallData?.value?.callId == callId) {
+                    account?.resetCallState()
+                }
 
                 // Limpiar DTMF
                 sipCoreManager.callManager?.clearDtmfQueue()
 
-                log.d(tag = TAG) { "Call cleanup completed for ${callData.callId}" }
+                log.d(tag = TAG) { "Call cleanup completed for $callId" }
 
             } catch (e: Exception) {
                 log.e(tag = TAG) { "Error during call cleanup: ${e.message}" }
@@ -1361,6 +1411,13 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
      * Envía mensaje REGISTER
      */
     suspend fun sendRegister(accountInfo: AccountInfo, isAppInBackground: Boolean) {
+        val accountKey = "${accountInfo.username}@${accountInfo.domain}"
+        if (!sipCoreManager.requestedAccounts.isRequested(accountKey)) {
+            log.w(tag = TAG) { "REGISTER omitido: la app no ha pedido registrar $accountKey" }
+            return
+        }
+        val signature = "$isAppInBackground|${accountInfo.token.value}|${accountInfo.provider.value}|${accountInfo.userAgent.value}"
+        if (!admitRegister(accountInfo, RegisterPacer.Kind.REGISTER, signature)) return
         try {
             // El 401/407 puede llegar cuando el ciclo de vida global ya cambio.
             // Guardar el modo de esta transaccion evita perder los parametros push.
@@ -1397,6 +1454,7 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
      * Envía mensaje UNREGISTER
      */
     suspend fun sendUnregister(accountInfo: AccountInfo) {
+        if (!admitRegister(accountInfo, RegisterPacer.Kind.UNREGISTER)) return
         try {
             val callId = accountInfo.callId.value ?: generateId()
             val fromTag = accountInfo.fromTag.value ?: generateId()

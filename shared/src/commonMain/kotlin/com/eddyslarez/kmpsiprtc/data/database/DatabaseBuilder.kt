@@ -8,7 +8,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 
 /**
- * Construye la instancia de SipDatabase con la configuración común
+ * Construye la instancia de SipDatabase con la configuración común. Sin borrado destructivo: una base de una
+ * versión sin migración ya la apartó `getDatabaseBuilder` antes de llegar aquí.
  */
 fun buildSipDatabase(
     builder: RoomDatabase.Builder<SipDatabase>
@@ -16,11 +17,11 @@ fun buildSipDatabase(
     return builder
         .setDriver(BundledSQLiteDriver())
         .setQueryCoroutineContext(Dispatchers.IO)
-        .fallbackToDestructiveMigration(dropAllTables = true) // Solo para desarrollo
+        .addMigrations(*SIP_DATABASE_MIGRATIONS.toTypedArray())
         .build()
 }
 
 /**
- * Función expect para obtener el builder específico de cada plataforma
+ * Builder de cada plataforma, con el archivo ya revisado por [guardedSipDatabase].
  */
 expect fun getDatabaseBuilder(): RoomDatabase.Builder<SipDatabase>
