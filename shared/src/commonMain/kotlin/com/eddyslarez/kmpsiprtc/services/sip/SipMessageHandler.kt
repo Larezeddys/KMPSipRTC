@@ -13,6 +13,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import com.eddyslarez.kmpsiprtc.utils.generateId
 import com.eddyslarez.kmpsiprtc.platform.log
@@ -21,6 +23,7 @@ import com.eddyslarez.kmpsiprtc.services.calls.CallStateManager
 import com.eddyslarez.kmpsiprtc.services.calls.MultiCallManager
 import com.eddyslarez.kmpsiprtc.services.calls.incomingCallSystemAudio
 import kotlinx.coroutines.IO
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.ExperimentalTime
 
 class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
@@ -35,18 +38,55 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
      */
     private val MAX_AUTH_RETRIES = 3
     private val REGISTER_WARN_PER_PERIOD = 20
+    private val DEFAULT_GRANTED_EXPIRES_SECONDS = 3600
     internal val registerPacer = RegisterPacer()
+
+    private class DeferredRegister(
+        val accountInfo: AccountInfo,
+        val isAppInBackground: Boolean,
+        val reason: RegisterPacer.Reason,
+    )
+
+    private val deferredRegisters = MutableStateFlow<Map<String, DeferredRegister>>(emptyMap())
 
     private suspend fun sendViaSharedWebSocket(message: String): Boolean {
         return sipCoreManager.sharedWebSocketManager.sendMessage(message)
     }
 
-    @OptIn(ExperimentalTime::class)
-    private fun admitRegister(accountInfo: AccountInfo, kind: RegisterPacer.Kind, signature: String = ""): Boolean {
-        if (!sipCoreManager.registerPacingEnabled) return true
+    private suspend fun sendAdmittedRegister(message: String): Boolean {
+        return sipCoreManager.sharedWebSocketManager.sendMessage(message, admittedRegister = true)
+    }
+
+    private fun nowMs(): Long = RegisterClock.nowMs()
+
+    internal fun grantRegister(accountKey: String) = registerPacer.grant(accountKey, nowMs())
+
+    internal fun isRegisterInFlight(accountKey: String): Boolean =
+        sipCoreManager.registerPacingEnabled && registerPacer.isInFlight(accountKey, nowMs())
+
+    internal fun registerBreakerRemainingMs(accountKey: String): Long =
+        registerPacer.breakerRemainingMs(accountKey, nowMs())
+
+    internal fun onClockJump() = registerPacer.onTransportReset()
+
+    internal fun forgetAccount(accountKey: String) {
+        deferredRegisters.update { it - accountKey }
+        registerPacer.onAccountRemoved(accountKey)
+    }
+
+    internal fun registerSentWithoutResponseSince(accountKey: String, since: Long): Boolean =
+        registerPacer.sentWithoutResponseSince(accountKey, since)
+
+    private fun admitRegister(
+        accountInfo: AccountInfo,
+        kind: RegisterPacer.Kind,
+        signature: String = "",
+        stale: Boolean = false,
+        reason: RegisterPacer.Reason = RegisterPacer.Reason.AUTOMATIC,
+    ): RegisterPacer.Verdict {
+        if (!sipCoreManager.registerPacingEnabled) return RegisterPacer.Verdict.SEND
         val accountKey = "${accountInfo.username}@${accountInfo.domain}"
-        val now = kotlin.time.Clock.System.now().toEpochMilliseconds()
-        val admission = registerPacer.admit(accountKey, kind, signature, now)
+        val admission = registerPacer.admit(accountKey, kind, signature, nowMs(), stale, reason)
         admission.report?.let { report ->
             val line = "[REG-RATE] $accountKey: ${report.sent} REGISTER enviados y ${report.dropped} descartados " +
                 "en ${report.periodMs / 1000}s"
@@ -56,11 +96,56 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
                 log.i(tag = TAG) { line }
             }
         }
-        if (admission.verdict == RegisterPacer.Verdict.SEND) return true
+        admission.breakerPauseMs?.let { pauseMs ->
+            log.w(tag = TAG) {
+                "[REG-RATE] $accountKey: al menos ${RegisterPacer.LONG_WINDOW_MAX_SENDS} REGISTER en " +
+                    "${RegisterPacer.LONG_WINDOW_MS / 1000}s; altas automáticas en pausa ${pauseMs / 1000}s"
+            }
+        }
         if (admission.firstDropOfPeriod) {
             log.w(tag = TAG) { "[REG-RATE] $kind de $accountKey descartado (${admission.verdict}); los siguientes solo se cuentan" }
         }
-        return false
+        return admission.verdict
+    }
+
+    private fun deferRegister(
+        accountKey: String,
+        accountInfo: AccountInfo,
+        isAppInBackground: Boolean,
+        reason: RegisterPacer.Reason,
+    ) {
+        val entry = DeferredRegister(accountInfo, isAppInBackground, reason)
+        var alreadyWaiting = false
+        deferredRegisters.update { current ->
+            alreadyWaiting = current.containsKey(accountKey)
+            current + (accountKey to entry)
+        }
+        log.d(tag = TAG) { "[REG-RATE] REGISTER de $accountKey aplazado: sale solo cuando el limitador lo admita" }
+        if (!alreadyWaiting) scope.launch { releaseDeferredWhenIdle(accountKey) }
+    }
+
+    private fun takeDeferredRegister(accountKey: String): DeferredRegister? {
+        var taken: DeferredRegister? = null
+        deferredRegisters.update { current ->
+            taken = current[accountKey]
+            current - accountKey
+        }
+        return taken
+    }
+
+    private suspend fun sendDeferredRegister(accountKey: String) {
+        val deferred = takeDeferredRegister(accountKey) ?: return
+        sendRegister(deferred.accountInfo, deferred.isAppInBackground, deferred.reason)
+    }
+
+    private suspend fun releaseDeferredWhenIdle(accountKey: String) {
+        while (deferredRegisters.value.containsKey(accountKey)) {
+            delay(RegisterPacer.IN_FLIGHT_TIMEOUT_MS)
+            if (!registerPacer.isInFlight(accountKey, nowMs())) {
+                sendDeferredRegister(accountKey)
+                return
+            }
+        }
     }
 
     /**
@@ -122,7 +207,6 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
     /**
      * Maneja respuestas de REGISTER
      */
-    @OptIn(ExperimentalTime::class)
     private suspend fun handleRegisterResponse(
         statusCode: Int,
         lines: List<String>,
@@ -131,50 +215,40 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
         val accountKey = "${accountInfo.username}@${accountInfo.domain}"
         val fullResponse = lines.joinToString("\r\n")
         val reason = SipMessageParser.extractStatusReason(fullResponse)
-        registerPacer.onResponse(
+        val unregister = sipCoreManager.sharedWebSocketManager.isUnregisterTransaction(fullResponse)
+        val grantedExpires = if (statusCode in 200..299 && !unregister) {
+            SipMessageParser.grantedExpiresSeconds(
+                fullResponse,
+                "${accountInfo.localContactId}@${accountInfo.localContactHost}"
+            )
+        } else {
+            null
+        }
+        val transactionClosed = registerPacer.onResponse(
             accountKey,
             statusCode,
             SipMessageParser.parseRetryAfter(fullResponse),
-            kotlin.time.Clock.System.now().toEpochMilliseconds()
+            nowMs(),
+            grantedExpires,
+            forUnregister = unregister,
         )
+        if (transactionClosed) scope.launch { sendDeferredRegister(accountKey) }
+
+        if (unregister) {
+            handleUnregisterResponse(statusCode, lines, accountInfo)
+            return
+        }
 
         when (statusCode) {
             200 -> {
                 scope.launch {
-                    log.d(tag = TAG) { "Registration successful for $accountKey" }
-
-                    // Resetear contador de auth retries tras registro exitoso
-                    accountInfo.authRetryCount.value = 0
-
-                    // También responde 200 al un-REGISTER de una cuenta retirada: no es un alta.
-                    if (!sipCoreManager.requestedAccounts.isRequested(accountKey)) {
-                        log.w(tag = TAG) { "200 OK de REGISTER ignorado: la app ya no pide registrar $accountKey" }
-                        return@launch
+                    try {
+                        confirmRegistration(accountKey, accountInfo, grantedExpires)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        log.e(tag = TAG) { "Error procesando el 200 OK de REGISTER de $accountKey: ${e.message}" }
                     }
-
-                    sipCoreManager.handleRegistrationSuccess(accountInfo)
-
-                    // Extraer el plazo concedido. Para push no planificar una renovacion
-                    // mas alla del maximo solicitado por politica (dos dias).
-                    val expiresValue = SipMessageParser.extractExpiresValue(fullResponse)
-                    val renewalExpires = if (accountInfo.registrationUsesPush.value) {
-                        minOf(expiresValue, SipMessageBuilder.MAX_PUSH_REGISTRATION_EXPIRES_SECONDS)
-                    } else {
-                        expiresValue
-                    }
-                    if (renewalExpires != expiresValue) {
-                        log.w(tag = TAG) {
-                            "Push registration expiry from server (${expiresValue}s) exceeds client maximum; " +
-                                "renewal is capped at ${renewalExpires}s for $accountKey"
-                        }
-                    }
-                    log.d(tag = TAG) { "Registration expires in ${expiresValue}s for $accountKey" }
-
-                    // Programar re-REGISTER automatico antes del vencimiento
-                    sipCoreManager.sharedWebSocketManager.scheduleRegistrationRenewal(
-                        accountKey,
-                        renewalExpires
-                    )
                 }
             }
 
@@ -186,7 +260,7 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
             403 -> {
                 scope.launch {
                     log.e(tag = TAG) { "Registration forbidden: $reason" }
-                    accountInfo.authRetryCount.value = 0
+                    accountInfo.registerAuthRetryCount.value = 0
                     sipCoreManager.handleRegistrationError(
                         accountInfo,
                         "Forbidden: $reason"
@@ -213,7 +287,7 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
                                 "Push registration rejected: OpenSIPS requires Min-Expires=${minExpiresHeader}s, " +
                                     "above the configured maximum ${maximum}s for $accountKey"
                             }
-                            accountInfo.authRetryCount.value = 0
+                            accountInfo.registerAuthRetryCount.value = 0
                             sipCoreManager.handleRegistrationError(
                                 accountInfo,
                                 "Push registration requires ${minExpiresHeader}s but maximum is ${maximum}s"
@@ -221,24 +295,19 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
                             return@launch
                         }
 
-                        log.w(tag = TAG) {
-                            "423 Interval Too Brief: server requires Min-Expires=$minExpiresHeader for $accountKey. " +
-                            "Re-registering (server will enforce the value in 200 OK)."
-                        }
-                        // El servidor devolvera el Min-Expires en el Expires del 200 OK,
-                        // que sera usado por scheduleRegistrationRenewal.
-                        // Solo reintentar una vez para evitar loops.
-                        val retryCount = accountInfo.authRetryCount.value
-                        if (retryCount < MAX_AUTH_RETRIES) {
-                            accountInfo.authRetryCount.value = retryCount + 1
-                            sendRegister(accountInfo, accountInfo.registrationUsesPush.value)
-                        } else {
-                            log.e(tag = TAG) { "423 retry limit reached for $accountKey" }
-                            accountInfo.authRetryCount.value = 0
+                        // Cada reintento sube el plazo pedido: un 423 con un mínimo ya aplicado no se repite.
+                        if (minExpiresHeader <= accountInfo.minRegisterExpires.value) {
+                            log.e(tag = TAG) { "423 repetido con Min-Expires=$minExpiresHeader ya aplicado para $accountKey" }
                             sipCoreManager.handleRegistrationError(
                                 accountInfo,
                                 "Interval Too Brief: server requires $minExpiresHeader"
                             )
+                        } else {
+                            accountInfo.minRegisterExpires.value = minExpiresHeader
+                            log.w(tag = TAG) {
+                                "423 Interval Too Brief: $accountKey vuelve a registrarse pidiendo al menos ${minExpiresHeader}s"
+                            }
+                            sendRegister(accountInfo, accountInfo.registrationUsesPush.value)
                         }
                     } else {
                         log.e(tag = TAG) {
@@ -292,6 +361,48 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
         }
     }
 
+    private suspend fun confirmRegistration(accountKey: String, accountInfo: AccountInfo, grantedExpires: Int?) {
+        log.d(tag = TAG) { "Registration successful for $accountKey" }
+        accountInfo.registerAuthRetryCount.value = 0
+
+        if (!sipCoreManager.requestedAccounts.isRequested(accountKey)) {
+            log.w(tag = TAG) { "200 OK de REGISTER de $accountKey tras retirarla la app: se da de baja el binding" }
+            if (sipCoreManager.sharedWebSocketManager.isConnected()) sendUnregister(accountInfo)
+            return
+        }
+
+        sipCoreManager.handleRegistrationSuccess(accountInfo)
+
+        // Para push no planificar una renovacion mas alla del maximo solicitado por politica (dos dias).
+        val expiresValue = grantedExpires ?: DEFAULT_GRANTED_EXPIRES_SECONDS
+        val renewalExpires = if (accountInfo.registrationUsesPush.value) {
+            minOf(expiresValue, SipMessageBuilder.MAX_PUSH_REGISTRATION_EXPIRES_SECONDS)
+        } else {
+            expiresValue
+        }
+        if (renewalExpires != expiresValue) {
+            log.w(tag = TAG) {
+                "Push registration expiry from server (${expiresValue}s) exceeds client maximum; " +
+                    "renewal is capped at ${renewalExpires}s for $accountKey"
+            }
+        }
+        log.d(tag = TAG) { "Registration expires in ${expiresValue}s for $accountKey" }
+
+        sipCoreManager.sharedWebSocketManager.scheduleRegistrationRenewal(accountKey, renewalExpires)
+    }
+
+    private suspend fun handleUnregisterResponse(statusCode: Int, lines: List<String>, accountInfo: AccountInfo) {
+        val accountKey = "${accountInfo.username}@${accountInfo.domain}"
+        when (statusCode) {
+            401, 407 -> handleAuthenticationChallenge(lines, accountInfo, "REGISTER", unregister = true)
+            in 200..299 -> {
+                accountInfo.registerAuthRetryCount.value = 0
+                log.d(tag = TAG) { "Baja confirmada para $accountKey" }
+            }
+            else -> log.w(tag = TAG) { "Baja de $accountKey respondida con $statusCode" }
+        }
+    }
+
     /**
      * Maneja respuestas de INVITE
      */
@@ -305,7 +416,7 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
         // a la que generó esta respuesta 200 OK.
         val messageCallId = SipMessageParser.extractCallId(lines.joinToString("\r\n"))
         val callData = if (messageCallId.isNotEmpty()) {
-            MultiCallManager.getCall(messageCallId) ?: accountInfo.currentCallData.value ?: return
+            MultiCallManager.getCall(messageCallId) ?: accountInfo.currentCallData.value?.takeIf { it.callId == messageCallId } ?: return
         } else {
             accountInfo.currentCallData.value ?: return
         }
@@ -660,7 +771,6 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
 
             // Detener cualquier ringtone existente
             sipCoreManager.audioManager.stopAllRingtones()
-            sipCoreManager.currentAccountInfo = accountInfo
 
             // === EXTRAER SDP ===
             val fullMessage = lines.joinToString("\r\n")
@@ -767,6 +877,7 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
             )
 
             // [OK] GUARDAR EN UN SOLO LUGAR
+            sipCoreManager.currentAccountInfo = accountInfo
             accountInfo.currentCallData.value = normalizedCallData
 
             // [OK] AGREGAR A MULTICALL MANAGER UNA SOLA VEZ
@@ -776,8 +887,8 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
             SipMessageParser.updateCSeqIfPresent(lines, accountInfo)
 
             // === CAMBIO DE ESTADO ===
-            CallStateManager.incomingCallReceived(normalizedCallData.callId, normalizedCallData.from)
-            sipCoreManager.notifyCallStateChanged(CallState.INCOMING_RECEIVED)
+            CallStateManager.incomingCallReceived(normalizedCallData.callId, normalizedCallData.from, normalizedCallData)
+            sipCoreManager.sipCallbacks?.onIncomingCall(normalizedCallData)
 
             // === ENVIAR RESPUESTAS SIP ===
             val tryingResponse = SipMessageBuilder.buildTryingResponse(accountInfo, normalizedCallData)
@@ -849,7 +960,7 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
             // accountInfo.currentCallData puede apuntar a otra llamada activa distinta.
             val byeCallId = SipMessageParser.extractCallId(lines.joinToString("\r\n"))
             val callData = if (byeCallId.isNotEmpty()) {
-                MultiCallManager.getCall(byeCallId) ?: accountInfo.currentCallData.value
+                MultiCallManager.getCall(byeCallId) ?: accountInfo.currentCallData.value?.takeIf { it.callId == byeCallId }
             } else {
                 accountInfo.currentCallData.value
             }
@@ -966,7 +1077,7 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
             // Extraer Call-ID del CANCEL para identificar la llamada correcta en multi-línea
             val cancelCallId = SipMessageParser.extractCallId(lines.joinToString("\r\n"))
             val callData = if (cancelCallId.isNotEmpty()) {
-                MultiCallManager.getCall(cancelCallId) ?: accountInfo.currentCallData.value
+                MultiCallManager.getCall(cancelCallId) ?: accountInfo.currentCallData.value?.takeIf { it.callId == cancelCallId }
             } else {
                 accountInfo.currentCallData.value
             }
@@ -1079,7 +1190,7 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
         // En multi-línea, accountInfo.currentCallData puede apuntar a otra llamada.
         val messageCallId = SipMessageParser.extractCallId(lines.joinToString("\r\n"))
         val callData = if (messageCallId.isNotEmpty()) {
-            MultiCallManager.getCall(messageCallId) ?: accountInfo.currentCallData.value
+            MultiCallManager.getCall(messageCallId) ?: accountInfo.currentCallData.value?.takeIf { it.callId == messageCallId }
         } else {
             accountInfo.currentCallData.value
         } ?: return
@@ -1190,20 +1301,22 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
     private suspend fun handleAuthenticationChallenge(
         lines: List<String>,
         accountInfo: AccountInfo,
-        method: String
+        method: String,
+        unregister: Boolean = false,
     ) {
         try {
             log.d(tag = TAG) { "Handling authentication challenge for $method" }
 
             // PROBLEMA 7: Proteccion contra auth-retry infinito
-            val currentRetryCount = accountInfo.authRetryCount.value
+            val retryCounter = if (method == "REGISTER") accountInfo.registerAuthRetryCount else accountInfo.authRetryCount
+            val currentRetryCount = retryCounter.value
             if (currentRetryCount >= MAX_AUTH_RETRIES) {
                 log.e(tag = TAG) {
                     "Max auth retries ($MAX_AUTH_RETRIES) reached for $method. " +
                     "Stopping to prevent infinite loop. Possible wrong credentials."
                 }
-                accountInfo.authRetryCount.value = 0 // Reset para futuros intentos manuales
-                if (method == "REGISTER") {
+                retryCounter.value = 0 // Reset para futuros intentos manuales
+                if (method == "REGISTER" && !unregister) {
                     sipCoreManager.handleRegistrationError(
                         accountInfo,
                         "Authentication failed after $MAX_AUTH_RETRIES attempts"
@@ -1226,11 +1339,12 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
                 "stale: ${authData.stale}, retry: ${currentRetryCount + 1}/$MAX_AUTH_RETRIES"
             }
 
-            // Si nonce es stale, resetear contador (no es un fallo de credenciales)
-            if (authData.stale) {
-                accountInfo.authRetryCount.value = 0
+            // En REGISTER el stale también cuenta, con o sin limitador: si no, dos transacciones que
+            // se invalidan el nonce mutuamente reinician el contador sin fin.
+            if (authData.stale && method != "REGISTER") {
+                retryCounter.value = 0
             } else {
-                accountInfo.authRetryCount.value = currentRetryCount + 1
+                retryCounter.value = currentRetryCount + 1
             }
 
             val authResult =
@@ -1240,28 +1354,38 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
             // Reenviar request con autenticacion usando el header correcto
             when (method) {
                 "REGISTER" -> {
-                    // El reintento es un alta con Expires > 0 aunque el desafiado fuera un un-REGISTER.
                     val accountKey = "${accountInfo.username}@${accountInfo.domain}"
-                    if (!sipCoreManager.requestedAccounts.isRequested(accountKey)) {
+                    if (!unregister && !sipCoreManager.requestedAccounts.isRequested(accountKey)) {
                         log.w(tag = TAG) { "Desafío de REGISTER sin responder: la app ya no pide registrar $accountKey" }
                         return
                     }
-                    if (!admitRegister(accountInfo, RegisterPacer.Kind.CHALLENGE_RESPONSE)) {
-                        accountInfo.authRetryCount.value = 0
-                        sipCoreManager.handleRegistrationError(accountInfo, "Too many authentication challenges")
+                    val verdict = admitRegister(accountInfo, RegisterPacer.Kind.CHALLENGE_RESPONSE, stale = authData.stale)
+                    if (verdict != RegisterPacer.Verdict.SEND) {
+                        accountInfo.registerAuthRetryCount.value = 0
+                        if (!unregister) {
+                            sipCoreManager.handleRegistrationError(accountInfo, "Too many authentication challenges")
+                        }
                         return
                     }
-                    val authenticatedRegister = SipMessageBuilder.buildAuthenticatedRegisterMessage(
-                        accountInfo = accountInfo,
-                        isAppInBackground = accountInfo.registrationUsesPush.value,
-                        pushProduction = sipCoreManager.pushProduction,
-                        apnsPushParam = sipCoreManager.apnsPushParam,
-                    )
+                    val authenticatedRequest = if (unregister) {
+                        SipMessageBuilder.buildUnregisterMessage(
+                            accountInfo,
+                            accountInfo.callId.value ?: generateId(),
+                            accountInfo.fromTag.value ?: generateId(),
+                        )
+                    } else {
+                        SipMessageBuilder.buildAuthenticatedRegisterMessage(
+                            accountInfo = accountInfo,
+                            isAppInBackground = accountInfo.registrationUsesPush.value,
+                            pushProduction = sipCoreManager.pushProduction,
+                            apnsPushParam = sipCoreManager.apnsPushParam,
+                        )
+                    }
                     sipCoreManager.sharedWebSocketManager.trackRegistrationTransaction(
-                        authenticatedRegister,
+                        authenticatedRequest,
                         accountInfo
                     )
-                    sendViaSharedWebSocket(authenticatedRegister)
+                    sendAdmittedRegister(authenticatedRequest)
                 }
 
                 "INVITE" -> {
@@ -1411,13 +1535,39 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
      * Envía mensaje REGISTER
      */
     suspend fun sendRegister(accountInfo: AccountInfo, isAppInBackground: Boolean) {
+        sendRegister(accountInfo, isAppInBackground, RegisterPacer.Reason.AUTOMATIC)
+    }
+
+    internal suspend fun sendRegister(
+        accountInfo: AccountInfo,
+        isAppInBackground: Boolean,
+        reason: RegisterPacer.Reason,
+    ) {
         val accountKey = "${accountInfo.username}@${accountInfo.domain}"
         if (!sipCoreManager.requestedAccounts.isRequested(accountKey)) {
             log.w(tag = TAG) { "REGISTER omitido: la app no ha pedido registrar $accountKey" }
             return
         }
         val signature = "$isAppInBackground|${accountInfo.token.value}|${accountInfo.provider.value}|${accountInfo.userAgent.value}"
-        if (!admitRegister(accountInfo, RegisterPacer.Kind.REGISTER, signature)) return
+        when (val verdict = admitRegister(accountInfo, RegisterPacer.Kind.REGISTER, signature, reason = reason)) {
+            RegisterPacer.Verdict.SEND -> Unit
+            RegisterPacer.Verdict.DEFER_IN_FLIGHT -> {
+                deferRegister(accountKey, accountInfo, isAppInBackground, reason)
+                return
+            }
+            RegisterPacer.Verdict.DROP_IN_FLIGHT -> return
+            else -> {
+                // Un cambio de modo descartado queda pendiente; otro descarte no deja IN_PROGRESS colgado.
+                val waitable = verdict != RegisterPacer.Verdict.DROP_TOO_SOON_AFTER_OK
+                if (reason == RegisterPacer.Reason.MODE_CHANGE && waitable) {
+                    deferRegister(accountKey, accountInfo, isAppInBackground, reason)
+                } else {
+                    sipCoreManager.settleUnsentRegister(accountKey)
+                }
+                return
+            }
+        }
+        accountInfo.registerAuthRetryCount.value = 0
         try {
             // El 401/407 puede llegar cuando el ciclo de vida global ya cambio.
             // Guardar el modo de esta transaccion evita perder los parametros push.
@@ -1442,7 +1592,7 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
                 registerMessage,
                 accountInfo
             )
-            sendViaSharedWebSocket(registerMessage)
+            sendAdmittedRegister(registerMessage)
             log.d(tag = TAG) { "REGISTER sent for ${accountInfo.username}@${accountInfo.domain}" }
 
         } catch (e: Exception) {
@@ -1454,7 +1604,8 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
      * Envía mensaje UNREGISTER
      */
     suspend fun sendUnregister(accountInfo: AccountInfo) {
-        if (!admitRegister(accountInfo, RegisterPacer.Kind.UNREGISTER)) return
+        if (admitRegister(accountInfo, RegisterPacer.Kind.UNREGISTER) != RegisterPacer.Verdict.SEND) return
+        accountInfo.registerAuthRetryCount.value = 0
         try {
             val callId = accountInfo.callId.value ?: generateId()
             val fromTag = accountInfo.fromTag.value ?: generateId()
@@ -1463,7 +1614,8 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
                 accountInfo, callId, fromTag
             )
 
-            sendViaSharedWebSocket(unregisterMessage)
+            sipCoreManager.sharedWebSocketManager.trackRegistrationTransaction(unregisterMessage, accountInfo)
+            sendAdmittedRegister(unregisterMessage)
             log.d(tag = TAG) { "UNREGISTER sent for ${accountInfo.username}@${accountInfo.domain}" }
 
         } catch (e: Exception) {
@@ -1475,6 +1627,7 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
      * Envía mensaje INVITE
      */
     suspend fun sendInvite(accountInfo: AccountInfo, callData: CallData) {
+        accountInfo.authRetryCount.value = 0
         try {
             val inviteMessage = SipMessageBuilder.buildInviteMessage(
                 accountInfo, callData, callData.localSdp
@@ -1555,6 +1708,7 @@ class SipMessageHandler(private val sipCoreManager: SipCoreManager) {
      */
     suspend fun sendReInvite(accountInfo: AccountInfo, callData: CallData, sdp: String) {
         try {
+            accountInfo.authRetryCount.value = 0
             val reInviteMessage = SipMessageBuilder.buildReInviteMessage(accountInfo, callData, sdp)
             sendViaSharedWebSocket(reInviteMessage)
 

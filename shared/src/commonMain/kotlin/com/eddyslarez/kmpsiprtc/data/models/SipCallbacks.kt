@@ -10,7 +10,7 @@ internal interface SipCallbacks {
     ) {
     }
 
-    fun onIncomingCall(callerNumber: String, callerName: String?) {}
+    fun onIncomingCall(call: CallData) {}
 
     /**
      * El llamante colgo antes de que se respondiera el INVITE entrante.

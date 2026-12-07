@@ -33,3 +33,6 @@ internal expect fun platformReleasesWebRtcOnDispose(): Boolean
  * se liberan al terminar la última.
  */
 internal expect fun platformCreatesCallMediaAtStartup(): Boolean
+
+/** `false` en escritorio: allí no hay push y un REGISTER nunca debe llevar parámetros de push por recuperación. */
+internal expect fun platformRegistersForPush(): Boolean

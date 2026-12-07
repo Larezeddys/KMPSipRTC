@@ -199,6 +199,7 @@ class SipReconnectionManager(
         isNetworkAvailable = false
         wasDisconnectedDueToNetwork = true
         reconnectionJob?.cancel()
+        messageHandler.registerPacer.onTransportReset()
 
         syncAccountsFromCoreManager()
 
@@ -323,14 +324,14 @@ class SipReconnectionManager(
     }
 
 
-    @OptIn(ExperimentalTime::class)
     private suspend fun waitForReconnectionResult(accountInfo: AccountInfo, timeoutMs: Long): Boolean {
-        val start = kotlin.time.Clock.System.now().toEpochMilliseconds()
         val checkInterval = 250L
-        while (kotlin.time.Clock.System.now().toEpochMilliseconds() - start < timeoutMs) {
+        var waited = 0L
+        while (waited < timeoutMs) {
             if (accountInfo.isRegistered.value) return true
             if (!networkManager.isNetworkAvailable()) return false
             delay(checkInterval)
+            waited += checkInterval
         }
         return false
     }

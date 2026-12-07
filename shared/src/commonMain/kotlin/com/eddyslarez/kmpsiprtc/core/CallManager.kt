@@ -222,6 +222,7 @@ class CallManager(
                     callId = callId,
                     to = phoneNumber,
                     from = accountInfo.username,
+                    sipName = "${accountInfo.username}@${accountInfo.domain}",
                     direction = CallDirections.OUTGOING,
                     inviteFromTag = generateSipTag(),
                     localSdp = sdp,
@@ -311,7 +312,7 @@ class CallManager(
 
         // Resolver callData desde AccountInfo o MultiCallManager
         val targetCallData = when {
-            callId != null -> MultiCallManager.getCall(callId) ?: accountInfo?.currentCallData?.value
+            callId != null -> MultiCallManager.getCall(callId) ?: accountInfo?.currentCallData?.value?.takeIf { it.callId == callId }
             else -> accountInfo?.currentCallData?.value ?: MultiCallManager.getAllCalls().firstOrNull()
         }
 
@@ -323,7 +324,7 @@ class CallManager(
         // Despachar segun callType
         when (targetCallData.callType) {
             CallType.MATRIX_INTERNAL -> endMatrixCall(targetCallData)
-            CallType.SIP_EXTERNAL -> endSipCall(targetCallData, accountInfo)
+            CallType.SIP_EXTERNAL -> endSipCall(targetCallData, sipCoreManager.activeAccounts.ownerOf(targetCallData))
             else -> {}
         }
     }
@@ -468,7 +469,7 @@ class CallManager(
         // Resolver callData desde AccountInfo o MultiCallManager
         val accountInfo = sipCoreManager.currentAccountInfo
         val targetCallData = when {
-            callId != null -> MultiCallManager.getCall(callId) ?: accountInfo?.currentCallData?.value
+            callId != null -> MultiCallManager.getCall(callId) ?: accountInfo?.currentCallData?.value?.takeIf { it.callId == callId }
             else -> accountInfo?.currentCallData?.value ?: MultiCallManager.getAllCalls().firstOrNull { it.direction == CallDirections.INCOMING }
         }
 
@@ -480,7 +481,7 @@ class CallManager(
         // Despachar segun callType
         when (targetCallData.callType) {
             CallType.MATRIX_INTERNAL -> acceptMatrixCall(targetCallData)
-            CallType.SIP_EXTERNAL -> acceptSipCall(targetCallData, accountInfo, recordCall)
+            CallType.SIP_EXTERNAL -> acceptSipCall(targetCallData, sipCoreManager.activeAccounts.ownerOf(targetCallData), recordCall)
             else -> {}
         }
     }
@@ -684,7 +685,7 @@ class CallManager(
         // Despachar segun callType
         when (targetCallData.callType) {
             CallType.MATRIX_INTERNAL -> declineMatrixCall(targetCallData)
-            CallType.SIP_EXTERNAL -> declineSipCall(targetCallData, accountInfo)
+            CallType.SIP_EXTERNAL -> declineSipCall(targetCallData, sipCoreManager.activeAccounts.ownerOf(targetCallData))
             else -> {}
         }
     }
@@ -760,12 +761,12 @@ class CallManager(
 
     fun holdCall(callId: String? = null) {
         invalidateOutgoingDtmfSender()
-        val accountInfo = sipCoreManager.currentAccountInfo ?: return
         val targetCallData = if (callId != null) {
             MultiCallManager.getCall(callId)
         } else {
-            accountInfo.currentCallData.value
+            sipCoreManager.currentAccountInfo?.currentCallData?.value
         } ?: return
+        val accountInfo = sipCoreManager.activeAccounts.ownerOf(targetCallData) ?: return
 
         // Usar estado específico de la llamada (no el estado global) para soportar multi-línea
         val targetState = MultiCallManager.getCallState(targetCallData.callId)?.state
@@ -802,12 +803,12 @@ class CallManager(
 
     fun resumeCall(callId: String? = null) {
         invalidateOutgoingDtmfSender()
-        val accountInfo = sipCoreManager.currentAccountInfo ?: return
         val targetCallData = if (callId != null) {
             MultiCallManager.getCall(callId)
         } else {
-            accountInfo.currentCallData.value
+            sipCoreManager.currentAccountInfo?.currentCallData?.value
         } ?: return
+        val accountInfo = sipCoreManager.activeAccounts.ownerOf(targetCallData) ?: return
 
         // Usar estado específico de la llamada (no el estado global) para soportar multi-línea
         val targetState = MultiCallManager.getCallState(targetCallData.callId)?.state
@@ -1043,7 +1044,7 @@ class CallManager(
             repeat(MediaRecoveryPolicy.MAX_ATTEMPTS) { attempt ->
                 if (webRtcManager.getConnectionState() == WebRtcConnectionState.CONNECTED) return@launch
                 val call = recoverableCall() ?: return@launch
-                if (!awaitSignaling()) {
+                if (!awaitSignaling(call)) {
                     log.w(TAG) { "[MEDIA] sin señalización SIP para renegociar ${call.callId}" }
                     return@launch
                 }
@@ -1066,10 +1067,10 @@ class CallManager(
         return call.takeIf { state == CallState.STREAMS_RUNNING || state == CallState.CONNECTED }
     }
 
-    private suspend fun awaitSignaling(): Boolean {
+    private suspend fun awaitSignaling(call: CallData): Boolean {
         var waited = 0L
         while (waited < MediaRecoveryPolicy.SIGNALING_WAIT_MS) {
-            val registered = sipCoreManager.currentAccountInfo?.isRegistered?.value == true
+            val registered = sipCoreManager.activeAccounts.ownerOf(call)?.isRegistered?.value == true
             val socketUp = runCatching { sipCoreManager.sharedWebSocketManager.isConnected() }.getOrDefault(false)
             if (registered && socketUp) return true
             delay(500)
@@ -1079,7 +1080,7 @@ class CallManager(
     }
 
     private suspend fun renegotiateMedia(call: CallData) {
-        val accountInfo = sipCoreManager.currentAccountInfo ?: return
+        val accountInfo = sipCoreManager.activeAccounts.ownerOf(call) ?: return
         // RESUMING solo por llamada (sin notificar a la UI): el 200 OK del re-INVITE aplica la
         // respuesta en ese estado y devuelve la llamada a STREAMS_RUNNING.
         MultiCallManager.updateCallState(call.callId, CallState.RESUMING)

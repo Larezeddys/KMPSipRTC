@@ -2,6 +2,8 @@ package com.eddyslarez.kmpsiprtc.data.models
 
 import androidx.compose.runtime.mutableStateListOf
 import com.eddyslarez.kmpsiprtc.core.SipCoreManager
+import com.eddyslarez.kmpsiprtc.core.ownerOf
+import com.eddyslarez.kmpsiprtc.services.unified.CallType
 import com.eddyslarez.kmpsiprtc.data.database.DatabaseManager
 import com.eddyslarez.kmpsiprtc.data.database.converters.toCallLog
 import com.eddyslarez.kmpsiprtc.platform.log
@@ -326,12 +328,11 @@ class CallHistoryManager(
         try {
             // Un intento push puede fallar antes de seleccionar currentAccountInfo.
             // Persistirlo en su cuenta destino, tambien cuando hay varias cuentas SIP.
-            val targetAccount = callData?.sipName?.takeIf { it.isNotBlank() }
-            val currentAccount = targetAccount?.let { name ->
-                sipCoreManager?.activeAccounts?.values?.firstOrNull {
-                    it.username == name || "${it.username}@${it.domain}" == name
-                }
-            } ?: sipCoreManager?.currentAccountInfo
+            val currentAccount = if (callData?.callType == CallType.SIP_EXTERNAL && callData.sipName.isNotBlank()) {
+                sipCoreManager?.activeAccounts?.ownerOf(callData)
+            } else {
+                sipCoreManager?.currentAccountInfo
+            }
             val dbManager = databaseManager ?: return
 
             if (currentAccount == null) {

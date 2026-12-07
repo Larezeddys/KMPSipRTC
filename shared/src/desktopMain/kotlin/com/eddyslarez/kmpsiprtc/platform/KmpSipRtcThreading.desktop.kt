@@ -25,3 +25,5 @@ internal actual fun platformSharesNetworkManager(): Boolean = true
 internal actual fun platformReleasesWebRtcOnDispose(): Boolean = true
 
 internal actual fun platformCreatesCallMediaAtStartup(): Boolean = false
+
+internal actual fun platformRegistersForPush(): Boolean = false

@@ -51,6 +51,9 @@ object DesktopAudioDevices {
     /** Lista vigente; se actualiza en caliente mientras haya alguien con [startMonitoring] activo. */
     val devices: StateFlow<DesktopAudioDeviceList> = _devices.asStateFlow()
 
+    val sessionInputName: StateFlow<String?> get() = DesktopAudioRouting.inputChanges
+    val sessionOutputName: StateFlow<String?> get() = DesktopAudioRouting.outputChanges
+
     /**
      * Entrada elegida por el usuario para todo el proceso (id estable o nombre; `null` = la del
      * sistema). La fijan `selectAudioInputDeviceById` y la app; los gestores de WebRTC nuevos
@@ -255,6 +258,9 @@ internal object DesktopAudioRouting {
     private val outputs = OwnedDeviceSelection()
     private val inputs = OwnedDeviceSelection()
 
+    val inputChanges get() = inputs.changes
+    val outputChanges get() = outputs.changes
+
     val selectedOutputName: String? get() = outputs.current()
 
     val selectedInputName: String? get() = inputs.current()
@@ -273,11 +279,14 @@ internal object DesktopAudioRouting {
 /** Dispositivo elegido por varios dueños: manda el último que eligió uno y sigue vivo. */
 internal class OwnedDeviceSelection {
     private val choices = LinkedHashMap<Any, String>()
+    private val selected = MutableStateFlow<String?>(null)
+    val changes = selected.asStateFlow()
 
     @Synchronized
     fun set(owner: Any, name: String?) {
         choices.remove(owner)
         if (!name.isNullOrBlank()) choices[owner] = name
+        selected.value = choices.values.lastOrNull()
     }
 
     @Synchronized

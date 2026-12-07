@@ -236,6 +236,8 @@ class AccountInfo(
     val challengeNonce = MutableStateFlow<String?>(null)
     val realm = MutableStateFlow<String?>(null)
     val authRetryCount = MutableStateFlow(0)
+    val registerAuthRetryCount = MutableStateFlow(0)
+    val minRegisterExpires = MutableStateFlow(0)
     val method = MutableStateFlow<String?>(null)
 
     /**
@@ -365,6 +367,7 @@ class AccountInfo(
     @OptIn(ExperimentalTime::class)
     suspend fun resetAuthState() = accountMutex.withLock {
         authRetryCount.value = 0
+        registerAuthRetryCount.value = 0
         challengeNonce.value = null
         authorizationHeader.value = null
         realm.value = null

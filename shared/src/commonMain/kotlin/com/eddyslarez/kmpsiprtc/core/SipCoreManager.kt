@@ -24,10 +24,12 @@ import com.eddyslarez.kmpsiprtc.platform.KmpSipRtcThreading
 import com.eddyslarez.kmpsiprtc.platform.PlatformRegistration
 import com.eddyslarez.kmpsiprtc.platform.platformCreatesCallMediaAtStartup
 import com.eddyslarez.kmpsiprtc.platform.platformReleasesWebRtcOnDispose
+import com.eddyslarez.kmpsiprtc.platform.platformRegistersForPush
 import com.eddyslarez.kmpsiprtc.platform.platformSharesNetworkManager
 import com.eddyslarez.kmpsiprtc.platform.log
 import com.eddyslarez.kmpsiprtc.services.calls.CallStateManager
 import com.eddyslarez.kmpsiprtc.services.calls.MultiCallManager
+import com.eddyslarez.kmpsiprtc.services.sip.RegisterPacer
 import com.eddyslarez.kmpsiprtc.services.sip.SipMessageHandler
 import com.eddyslarez.kmpsiprtc.services.sip.initializeBootRegistration
 import com.eddyslarez.kmpsiprtc.services.webrtc.CompositeWebRtcEventListener
@@ -99,6 +101,17 @@ class SipCoreManager private constructor(
     internal val createsCallMediaAtStartup: Boolean
         get() = platformCreatesCallMediaAtStartup() || !config.callMediaOnDemand
     internal val registerPacingEnabled: Boolean get() = config.registerPacingEnabled
+    internal val recoveryBackgroundMode: Boolean get() = platformRegistersForPush() || isAppInBackground
+
+    internal fun recoveryUserAgent(): String =
+        if (platformRegistersForPush()) "${userAgent()} Push" else userAgent()
+
+    /** Un alta que el limitador no dejó salir no puede dejar la cuenta en IN_PROGRESS. */
+    internal fun settleUnsentRegister(accountKey: String) {
+        if (getRegistrationState(accountKey) != RegistrationState.IN_PROGRESS) return
+        val registered = activeAccounts[accountKey]?.isRegistered?.value ?: return
+        updateRegistrationState(accountKey, if (registered) RegistrationState.OK else RegistrationState.FAILED)
+    }
     var callStartTimeMillis: Long = 0
     var currentAccountInfo: AccountInfo? = null
     var isAppInBackground = false
@@ -916,11 +929,7 @@ class SipCoreManager private constructor(
 
             when (state) {
                 CallState.INCOMING_RECEIVED -> {
-                    currentAccountInfo?.currentCallData?.let { callData ->
-                        sipCallbacks?.onIncomingCall(callData.value?.from ?: "",
-                            callData.value?.remoteDisplayName
-                        )
-                    }
+                    currentAccountInfo?.currentCallData?.value?.let { sipCallbacks?.onIncomingCall(it) }
                 }
 
                 CallState.CONNECTED, CallState.STREAMS_RUNNING -> {
@@ -1070,7 +1079,7 @@ class SipCoreManager private constructor(
                 updateRegistrationState(accountKey, RegistrationState.IN_PROGRESS)
 
                 // Enviar registro actualizado
-                messageHandler.sendRegister(accountInfo, isAppInBackground)
+                messageHandler.sendRegister(accountInfo, isAppInBackground, RegisterPacer.Reason.MODE_CHANGE)
 
                 log.d(tag = TAG) { "[OK] Registration refreshed successfully for: $accountKey" }
                 successfulRefreshes++
@@ -1102,7 +1111,7 @@ class SipCoreManager private constructor(
         try {
             log.d(tag = TAG) { "Starting register for $accountKey" }
             requestedAccounts.request(accountKey)
-            messageHandler.registerPacer.grant(accountKey, kotlin.time.Clock.System.now().toEpochMilliseconds())
+            messageHandler.grantRegister(accountKey)
 
             val accountInfo = AccountInfo(
                 username = username,
@@ -1240,7 +1249,7 @@ class SipCoreManager private constructor(
                     log.d(tag = TAG) { "Attempting register2 retry $retryCount for $accountKey" }
                     updateRegistrationState(accountKey, RegistrationState.IN_PROGRESS)
 
-                    val success = safeRegister(accountInfo, isBackground = true)
+                    val success = safeRegister(accountInfo, isBackground = recoveryBackgroundMode)
 
                     if (success) {
                         log.d(tag = TAG) { "Register2 retry $retryCount successful for $accountKey" }
@@ -1301,6 +1310,13 @@ class SipCoreManager private constructor(
         }
     }
 
+    /** Estado por cuenta del limitador, la renovación y el guardián: una cuenta retirada vuelve limpia. */
+    private suspend fun forgetRegistrationState(accountKey: String) {
+        messageHandler.forgetAccount(accountKey)
+        sharedWebSocketManager.cancelRenewal(accountKey)
+        if (::registrationGuardian.isInitialized) registrationGuardian.forgetAccount(accountKey)
+    }
+
     suspend fun unregister(username: String, domain: String) {
         val accountKey = "$username@$domain"
         requestedAccounts.withdraw(accountKey)
@@ -1312,6 +1328,7 @@ class SipCoreManager private constructor(
 
             activeAccounts.remove(accountKey)
             updateRegistrationState(accountKey, RegistrationState.NONE)
+            forgetRegistrationState(accountKey)
 
             // Eliminar de BD
             val dbManager = getDatabaseManager()
@@ -1762,7 +1779,7 @@ fun handleRegistrationSuccess(accountInfo: AccountInfo) {
                         accountInfo.provider.value = dbAccount.pushProvider ?: "fcm"
 
                         // Intentar registro
-                        val success = safeRegister(accountInfo, true)
+                        val success = safeRegister(accountInfo, recoveryBackgroundMode)
 
                         if (success) {
                             log.d(tag = TAG) { "Delayed recovery successful for $accountKey" }
@@ -1864,14 +1881,14 @@ fun handleRegistrationSuccess(accountInfo: AccountInfo) {
                                 usePersistentRegistrationIdentity(dbAccount.id)
                                 token.value = dbAccount.pushToken ?: ""
                                 provider.value = dbAccount.pushProvider ?: "fcm"
-                                userAgent.value = "${userAgent()} Push"
+                                userAgent.value = recoveryUserAgent()
                                 isRegistered.value = false
                             }
 
                             activeAccounts[accountKey] = accountInfo
                             updateRegistrationState(accountKey, RegistrationState.NONE)
 
-                            val success = safeRegister(accountInfo, true)
+                            val success = safeRegister(accountInfo, recoveryBackgroundMode)
                             log.d(tag = TAG) { "Recovery attempt for $accountKey: $success" }
 
                         } catch (e: Exception) {
@@ -1911,6 +1928,7 @@ fun handleRegistrationSuccess(accountInfo: AccountInfo) {
     }
 
 
+    @OptIn(ExperimentalTime::class)
     suspend fun forceReregisterAllAccounts(): String {
         log.d(tag = TAG) { "=== FORCING RE-REGISTRATION OF ALL ACCOUNTS ===" }
 
@@ -1944,7 +1962,8 @@ fun handleRegistrationSuccess(accountInfo: AccountInfo) {
                     delay(1000)
 
                     updateRegistrationState(accountKey, RegistrationState.IN_PROGRESS)
-                    val success = safeRegister(accountInfo, true)
+                    messageHandler.grantRegister(accountKey)
+                    val success = safeRegister(accountInfo, isAppInBackground)
 
                     results[accountKey] = success
                     report.appendLine("  Result: ${if (success) "SUCCESS" else "FAILED"}")
@@ -2207,7 +2226,7 @@ fun handleRegistrationSuccess(accountInfo: AccountInfo) {
             val success = sharedWebSocketManager.registerAccount(
                 accountInfo,
                 isBackground,
-                skipUnregister = true
+                RegisterPacer.Reason.MODE_CHANGE
             )
 
             if (success) {
@@ -2334,6 +2353,7 @@ fun handleRegistrationSuccess(accountInfo: AccountInfo) {
                         accountInfo.resetCallState()
 
                         updateRegistrationState(accountKey, RegistrationState.CLEARED)
+                        forgetRegistrationState(accountKey)
                     } catch (e: Exception) {
                         log.e(tag = TAG) { "Error unregistering account: ${e.message}" }
                     }

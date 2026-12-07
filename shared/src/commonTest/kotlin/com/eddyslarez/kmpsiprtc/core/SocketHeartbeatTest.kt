@@ -17,4 +17,23 @@ class SocketHeartbeatTest {
         assertTrue(heartbeat.isFresh(1_362_000L, 30_000L))
         assertFalse(heartbeat.isFresh(1_393_000L, 30_000L))
     }
+
+    @Test
+    fun conLlamadaActivaElSocketNoSeReabrePorSospechaHastaElLimiteDeSilencio() {
+        val limit = SocketHeartbeat.CALL_SOCKET_SILENCE_LIMIT_MS
+        assertTrue(SocketHeartbeat.keepsSocketForCall(connected = true, callActive = true, silentForMs = 0))
+        assertTrue(SocketHeartbeat.keepsSocketForCall(connected = true, callActive = true, silentForMs = limit - 1))
+        assertFalse(SocketHeartbeat.keepsSocketForCall(connected = true, callActive = true, silentForMs = limit))
+        assertFalse(SocketHeartbeat.keepsSocketForCall(connected = true, callActive = false, silentForMs = 0))
+        assertFalse(SocketHeartbeat.keepsSocketForCall(connected = false, callActive = true, silentForMs = 0))
+    }
+
+    @Test
+    fun cualquierSenalDeVidaReiniciaElSilencio() {
+        val heartbeat = SocketHeartbeat()
+        heartbeat.onActivity(10_000L)
+        assertTrue(heartbeat.silentForMs(200_000L) >= SocketHeartbeat.CALL_SOCKET_SILENCE_LIMIT_MS)
+        heartbeat.onActivity(195_000L)
+        assertTrue(heartbeat.silentForMs(200_000L) < SocketHeartbeat.CALL_SOCKET_SILENCE_LIMIT_MS)
+    }
 }

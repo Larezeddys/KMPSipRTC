@@ -5,18 +5,24 @@ import com.eddyslarez.kmpsiprtc.data.models.RegistrationState
 import com.eddyslarez.kmpsiprtc.data.models.SipConfig
 import com.eddyslarez.kmpsiprtc.platform.LogRedactor
 import com.eddyslarez.kmpsiprtc.platform.log
+import com.eddyslarez.kmpsiprtc.services.calls.CallStateManager
+import com.eddyslarez.kmpsiprtc.services.calls.MultiCallManager
+import com.eddyslarez.kmpsiprtc.services.sip.RegisterClock
+import com.eddyslarez.kmpsiprtc.services.sip.RegisterPacer
+import com.eddyslarez.kmpsiprtc.services.sip.RegisterTransactions
+import com.eddyslarez.kmpsiprtc.services.sip.RenewalPlan
 import com.eddyslarez.kmpsiprtc.services.sip.SipMessageHandler
 import com.eddyslarez.kmpsiprtc.services.webSocket.MultiplatformWebSocket
 import com.eddyslarez.kmpsiprtc.services.webSocket.createWebSocket
 import com.eddyslarez.kmpsiprtc.utils.generateNewCallId
 import com.eddyslarez.kmpsiprtc.utils.generateNewFromTag
-import com.eddyslarez.kmpsiprtc.utils.ConcurrentMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +31,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.min
 import kotlin.random.Random
 import kotlin.time.ExperimentalTime
@@ -58,10 +65,11 @@ class SharedWebSocketManager(
         private const val FAILED_NOTIFY_THRESHOLD = 30      // Intentos antes de notificar onConnectionFailed (informativo)
 
         // Renovacion de registro (ver scheduleRegistrationRenewal)
-        private const val RENEWAL_MARGIN_SECONDS = 10       // Se re-registra 10s antes de vencer
-        private const val MIN_RENEWAL_DELAY_MS = 5_000L     // Suelo por si el server da un Expires ridiculo
         private const val RENEWAL_CONFIRMATION_TIMEOUT_MS = 30_000L // Reintento si el 200 OK no llega
         private const val RENEWAL_RETRY_DELAY_MS = 15_000L  // Reintento si no se pudo ni enviar
+        private const val RENEWAL_CLOCK_CHECK_MS = 30_000L
+        private const val RENEWAL_SLEEP_THRESHOLD_MS = 60_000L
+        private const val RENEWAL_SILENT_ATTEMPTS_BEFORE_RECONNECT = 2
 
         // Diagnostico
         private const val HEARTBEAT_INTERVAL_MS = 5 * 60_000L
@@ -76,12 +84,7 @@ class SharedWebSocketManager(
     private var reconnectJob: Job? = null
     private val connectionMutex = Mutex()
     private val registrationMutex = Mutex()
-    private data class RegistrationTransaction(
-        val accountInfo: AccountInfo,
-        val usesPush: Boolean,
-    )
-
-    private val registrationTransactions = ConcurrentMap<String, RegistrationTransaction>()
+    private val registrationTransactions = RegisterTransactions<AccountInfo>()
     private var lastError: Exception? = null
     private var disconnectedSince = 0L  // Timestamp cuando se perdio conexion
     private var lastErrorTimestamp = 0L // Para debounce de onError()
@@ -97,8 +100,7 @@ class SharedWebSocketManager(
     // Mantener track de que cuentas estan usando esta conexion
     private val registeredAccounts = mutableSetOf<String>()
 
-    // Jobs de renovacion de registro per-account
-    private val renewalJobs = mutableMapOf<String, Job>()
+    private val renewals = RenewalPlan<Job> { it.isActive }
 
     /**
      * Generacion del socket vigente.
@@ -113,9 +115,6 @@ class SharedWebSocketManager(
      * Por eso cada listener captura su generacion y se ignora si ya no es la vigente.
      */
     private var socketGeneration = 0
-
-    /** Deadline de renovacion por cuenta, solo para el heartbeat de diagnostico. */
-    private val renewalDeadlines = mutableMapOf<String, Long>()
 
     private var heartbeatJob: Job? = null
 
@@ -181,6 +180,8 @@ class SharedWebSocketManager(
             // Generacion nueva: a partir de aqui los callbacks del socket anterior se ignoran.
             val generation = ++socketGeneration
             messageHandler.registerPacer.onTransportReset()
+            // El binding va ligado al socket: las cuentas que siguen en OK renuevan ya por el nuevo.
+            renewals.expediteAll(RegisterClock.nowMs())
             // Cada transporte empieza sin pong previo, incluso en cierres voluntarios donde
             // handleTransportDown no se ejecuta. Un pong viejo invalidaba el socket nuevo.
             heartbeat.reset()
@@ -245,17 +246,21 @@ class SharedWebSocketManager(
     /**
      * Registrar una cuenta usando el WebSocket compartido.
      *
-     * CRITICO para OpenSIPS con max_contacts=1:
-     * Cuando se re-registra despues de una reconexion (nuevo WebSocket -> nuevo Contact),
-     * primero se envia UNREGISTER (Expires:0) del Contact anterior para evitar
-     * "phantom registrations" que nunca expiran.
+     * Sin baja previa: el Contact y el +sip.instance son estables por cuenta y el registrar sustituye
+     * el binding. La baja previa abría una segunda transacción en paralelo cuyo 200 OK reprogramaba
+     * la renovación en curso, y la renovación cancelada enviaba aun así otro REGISTER.
      */
     suspend fun registerAccount(
         accountInfo: AccountInfo,
         isBackground: Boolean = false,
-        skipUnregister: Boolean = false
+    ): Boolean = registerAccount(accountInfo, isBackground, RegisterPacer.Reason.AUTOMATIC)
+
+    internal suspend fun registerAccount(
+        accountInfo: AccountInfo,
+        isBackground: Boolean,
+        reason: RegisterPacer.Reason,
     ): Boolean = registrationMutex.withLock {
-        registerAccountLocked(accountInfo, isBackground, skipUnregister)
+        registerAccountLocked(accountInfo, isBackground, reason)
     }
 
     /**
@@ -267,28 +272,35 @@ class SharedWebSocketManager(
         accountInfo: AccountInfo,
         isBackground: Boolean
     ): Boolean = registrationMutex.withLock {
-        accountInfo.isRegistered.value = false
-        accountInfo.callId.value = generateNewCallId()
-        accountInfo.fromTag.value = generateNewFromTag()
-        accountInfo.resetCSeq()
-        accountInfo.toTag.value = null
+        val accountKey = "${accountInfo.username}@${accountInfo.domain}"
+        // Con una transacción en vuelo el diálogo no se toca: su respuesta al desafío saldría con
+        // el Call-ID nuevo y el servidor la rechazaría.
+        if (messageHandler.isRegisterInFlight(accountKey)) {
+            log.d(tag = TAG) { "Registration dialog kept for $accountKey: a REGISTER is still in flight" }
+        } else {
+            accountInfo.isRegistered.value = false
+            accountInfo.callId.value = generateNewCallId()
+            accountInfo.fromTag.value = generateNewFromTag()
+            accountInfo.resetCSeq()
+            accountInfo.toTag.value = null
 
-        log.d(tag = TAG) {
-            "New registration dialog for ${accountInfo.username}@${accountInfo.domain}: " +
-                "Call-ID=${accountInfo.callId.value?.take(8)}..., " +
-                "From-Tag=${accountInfo.fromTag.value?.take(8)}..., CSeq=1"
+            log.d(tag = TAG) {
+                "New registration dialog for $accountKey: " +
+                    "Call-ID=${accountInfo.callId.value?.take(8)}..., " +
+                    "From-Tag=${accountInfo.fromTag.value?.take(8)}..., CSeq=1"
+            }
         }
 
-        registerAccountLocked(accountInfo, isBackground, skipUnregister = true)
+        registerAccountLocked(accountInfo, isBackground, RegisterPacer.Reason.CONVERGENCE)
     }
 
     private suspend fun registerAccountLocked(
         accountInfo: AccountInfo,
-        isBackground: Boolean = false,
-        skipUnregister: Boolean = false
+        isBackground: Boolean,
+        reason: RegisterPacer.Reason,
     ): Boolean {
         // Verificar salud del WebSocket antes de registrar
-        if (!isWebSocketHealthy()) {
+        if (!isWebSocketHealthy() && !mustKeepSocketForCall()) {
             log.w(tag = TAG) { "WebSocket not healthy, forcing reconnection before register" }
             // Un socket que sigue abriendo no debe cerrarse por otro REGISTER concurrente.
             if (!isConnecting) forceReconnect()
@@ -312,27 +324,8 @@ class SharedWebSocketManager(
             val accountKey = "${accountInfo.username}@${accountInfo.domain}"
             log.d(tag = TAG) { "Registering account via shared WebSocket: $accountKey" }
 
-            // PROBLEMA 2: Antes de re-registrar, enviar UNREGISTER si la cuenta
-            // ya estaba registrada previamente. Esto asegura que OpenSIPS
-            // (con max_contacts=1) libere el Contact anterior correctamente.
-            // No se hace en el primer registro ni cuando skipUnregister es true.
-            if (!skipUnregister && registeredAccounts.contains(accountKey) && accountInfo.isRegistered.value) {
-                log.d(tag = TAG) {
-                    "Sending UNREGISTER before re-REGISTER for $accountKey " +
-                    "(OpenSIPS max_contacts=1 cleanup)"
-                }
-                try {
-                    messageHandler.sendUnregister(accountInfo)
-                    // Esperar breve para que el servidor procese el UNREGISTER
-                    delay(300)
-                } catch (e: Exception) {
-                    log.w(tag = TAG) { "UNREGISTER before re-REGISTER failed (non-fatal): ${e.message}" }
-                    // Continuar con el registro aunque falle el UNREGISTER
-                }
-            }
-
             // Enviar REGISTER
-            messageHandler.sendRegister(accountInfo, isBackground)
+            messageHandler.sendRegister(accountInfo, isBackground, reason)
 
             // Agregar a cuentas registradas
             registeredAccounts.add(accountKey)
@@ -340,6 +333,8 @@ class SharedWebSocketManager(
             log.d(tag = TAG) { "Register message sent for: $accountKey" }
             true
 
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             log.e(tag = TAG) { "Error registering account: ${e.message}" }
             false
@@ -378,11 +373,24 @@ class SharedWebSocketManager(
         return heartbeat.isFresh(kotlin.time.Clock.System.now().toEpochMilliseconds(), config.pingIntervalMs)
     }
 
+    /** El diálogo de una llamada en curso va por este socket: abierto, no se reabre por sospecha. */
+    internal fun mustKeepSocketForCall(): Boolean =
+        SocketHeartbeat.keepsSocketForCall(
+            connected = isConnected(),
+            callActive = CallStateManager.getCurrentState().isActive() || MultiCallManager.hasActiveCalls(),
+            silentForMs = heartbeat.silentForMs(RegisterClock.nowMs()),
+        )
+
     /**
-     * Forzar reconexion cerrando la conexion actual.
+     * Forzar reconexion cerrando la conexion actual. Todas sus llamadas son por sospecha o por rutina
+     * (una caída real del transporte va por [handleTransportDown]), así que nunca corta una llamada activa.
      * Guard: si ya hay un forceReconnect en curso, ignorar la solicitud.
      */
     fun forceReconnect() {
+        if (mustKeepSocketForCall()) {
+            log.w(tag = TAG) { "forceReconnect omitido: hay una llamada activa por este socket" }
+            return
+        }
         if (isForceReconnecting) {
             log.d(tag = TAG) { "forceReconnect ya en progreso, ignorando solicitud duplicada" }
             return
@@ -431,9 +439,16 @@ class SharedWebSocketManager(
     }
 
     /**
-     * Enviar mensaje SIP arbitrario
+     * Enviar mensaje SIP arbitrario. Un REGISTER solo sale si ya pasó por el limitador de
+     * [SipMessageHandler] (`admittedRegister`).
      */
-    suspend fun sendMessage(message: String): Boolean {
+    suspend fun sendMessage(message: String, admittedRegister: Boolean = false): Boolean {
+        if (!admittedRegister && sipCoreManager.registerPacingEnabled && RegisterTransactions.isRegisterRequest(message)) {
+            log.w(tag = TAG) {
+                "[REG-RATE] REGISTER que no pasó por el limitador descartado ${LogRedactor.summarizeSipMessage(message)}"
+            }
+            return false
+        }
         if (!ensureConnected()) {
             log.e(tag = TAG) { "Cannot send message - WebSocket not connected" }
             return false
@@ -478,6 +493,7 @@ class SharedWebSocketManager(
             override fun onOpen() {
                 if (isStale("OPEN")) return
                 log.d(tag = TAG) { "[WS gen=$generation] OPEN" }
+                heartbeat.onActivity(RegisterClock.nowMs())
                 onConnectionSuccess()
 
                 scope.launch {
@@ -487,20 +503,14 @@ class SharedWebSocketManager(
 
             override fun onMessage(message: String) {
                 if (isStale("MESSAGE")) return
+                heartbeat.onActivity(RegisterClock.nowMs())
                 scope.launch {
-                    // Determinar a que cuenta pertenece el mensaje
-                    val accountInfo = determineAccountFromMessage(message)
-
-                    if (accountInfo != null) {
-                        messageHandler.handleSipMessage(message, accountInfo)
-                        completeRegistrationTransaction(message)
-                    } else {
-                        log.w(tag = TAG) { "Could not determine account for message" }
-                        // Procesar con primera cuenta disponible como fallback
-                        sipCoreManager.activeAccounts.values.firstOrNull()?.let { account ->
-                            messageHandler.handleSipMessage(message, account)
-                            completeRegistrationTransaction(message)
-                        }
+                    try {
+                        processIncomingMessage(message)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        log.e(tag = TAG) { "Error processing SIP message: ${e.message}" }
                     }
                 }
             }
@@ -555,6 +565,7 @@ class SharedWebSocketManager(
                 val now = kotlin.time.Clock.System.now().toEpochMilliseconds()
                 val sinceLast = if (lastPongTimestamp == 0L) -1L else now - lastPongTimestamp
                 heartbeat.onPong(now)
+                heartbeat.onActivity(RegisterClock.nowMs())
                 log.d(tag = TAG) { "[WS gen=$generation] PONG rtt=${timeMs}ms since_last=${sinceLast}ms" }
             }
 
@@ -563,11 +574,7 @@ class SharedWebSocketManager(
                     val account = sipCoreManager.activeAccounts[accountKey]
                     if (account != null && isConnected()) {
                         log.d(tag = TAG) { "Renewing registration for: $accountKey (re-REGISTER before expiry)" }
-                        val success = registerAccount(
-                            account,
-                            sipCoreManager.isAppInBackground,
-                            skipUnregister = true
-                        )
+                        val success = registerAccount(account, sipCoreManager.isAppInBackground)
                         if (success) {
                             log.d(tag = TAG) { "Renewal REGISTER sent for: $accountKey" }
                         } else {
@@ -659,10 +666,14 @@ class SharedWebSocketManager(
                     val now = kotlin.time.Clock.System.now().toEpochMilliseconds()
                     val upSeconds = (now - startedAtMs) / 1000
                     val lastPong = if (lastPongTimestamp == 0L) "never" else "${(now - lastPongTimestamp) / 1000}s"
+                    val deadlines = renewals.deadlines()
+                    val monotonicNow = RegisterClock.nowMs()
                     val accounts = registeredAccounts.joinToString(",") { key ->
                         val state = sipCoreManager.getRegistrationState(key)
-                        val renewIn = renewalDeadlines[key]?.let { "${(it - now) / 1000}s" } ?: "none"
-                        "$key:$state,renew_in=$renewIn"
+                        val renewIn = deadlines[key]?.let { "${(it - monotonicNow) / 1000}s" } ?: "none"
+                        val pausedMs = messageHandler.registerBreakerRemainingMs(key)
+                        val paused = if (pausedMs > 0) ",reg_paused=${pausedMs / 1000}s" else ""
+                        "$key:$state,renew_in=$renewIn$paused"
                     }.ifEmpty { "none" }
                     log.i(tag = TAG) {
                         "[HEARTBEAT] up=${upSeconds}s ws=${_connectionState.value}(gen=$socketGeneration," +
@@ -681,7 +692,6 @@ class SharedWebSocketManager(
      * Despues de reconexion WebSocket, el Contact anterior ya no es valido
      * porque la conexion cambio. Con OpenSIPS max_contacts=1, el nuevo
      * REGISTER reemplazara al anterior automaticamente gracias al +sip.instance.
-     * No se envia UNREGISTER previo aqui porque la conexion anterior ya murio.
      */
     private suspend fun reregisterOnlyFailedAccounts() {
         log.d(tag = TAG) { "Re-registering failed accounts after WebSocket reconnection" }
@@ -691,9 +701,12 @@ class SharedWebSocketManager(
 
             if (account != null) {
                 val state = sipCoreManager.getRegistrationState(accountKey)
+                // Una cuenta en OK con bucle de renovación vivo renueva sola por el socket nuevo
+                // (connect() le adelanta el plazo); sin bucle, su alta sale de aquí.
                 val needsRegistration = !account.isRegistered.value ||
                         state == RegistrationState.FAILED ||
-                        state == RegistrationState.NONE
+                        state == RegistrationState.NONE ||
+                        !renewals.hasLiveLoop(accountKey)
 
                 if (needsRegistration) {
                     log.d(tag = TAG) { "Account $accountKey needs re-registration (state: $state)" }
@@ -718,115 +731,63 @@ class SharedWebSocketManager(
             val account = sipCoreManager.activeAccounts[accountKey]
             if (account != null) {
                 delay(500)
-                // skipUnregister=true: la conexion anterior murio, no podemos enviar
-                // UNREGISTER por ella. OpenSIPS reemplazara el Contact gracias a +sip.instance.
-                registerAccount(account, sipCoreManager.isAppInBackground, skipUnregister = true)
+                registerAccount(account, sipCoreManager.isAppInBackground)
             }
         }
     }
 
 
-    /** Registra cada REGISTER por Call-ID y CSeq para resolver su respuesta exacta. */
-    suspend fun trackRegistrationTransaction(message: String, accountInfo: AccountInfo) {
-        registrationTransactionKey(message)?.let { key ->
-            registrationTransactions.put(
-                key,
-                RegistrationTransaction(
-                    accountInfo = accountInfo,
-                    usesPush = message.contains(";pn-prid=", ignoreCase = true),
-                )
-            )
+    private suspend fun processIncomingMessage(message: String) {
+        if (isOrphanRegisterResponse(message)) {
+            log.w(tag = TAG) {
+                "[REG] Respuesta a REGISTER sin transacción pendiente ignorada " +
+                    LogRedactor.summarizeSipMessage(message)
+            }
+            return
+        }
+        val accountInfo = determineAccountFromMessage(message)
+
+        if (accountInfo != null) {
+            messageHandler.handleSipMessage(message, accountInfo)
+            completeRegistrationTransaction(message)
+        } else {
+            log.w(tag = TAG) { "No se pudo identificar la cuenta SIP de ${LogRedactor.summarizeSipMessage(message)}" }
         }
     }
 
-    private suspend fun completeRegistrationTransaction(message: String) {
-        if (!message.startsWith("SIP/2.0")) return
-        registrationTransactionKey(message)?.let { key ->
-            registrationTransactions.remove(key)
-        }
+    /** Registra cada REGISTER (alta o baja) por Call-ID y CSeq para resolver su respuesta exacta. */
+    fun trackRegistrationTransaction(message: String, accountInfo: AccountInfo) {
+        registrationTransactions.track(message, accountInfo)
     }
 
-    private fun registrationTransactionKey(message: String): String? {
-        val lines = message.split("\r\n")
-        val cseq = lines.firstOrNull { it.startsWith("CSeq:", ignoreCase = true) }
-            ?.substringAfter(":")?.trim()?.split(Regex("\\s+"))
-            ?: return null
-        if (cseq.size < 2 || !cseq[1].equals("REGISTER", ignoreCase = true)) return null
-        val callId = lines.firstOrNull { it.startsWith("Call-ID:", ignoreCase = true) }
-            ?.substringAfter(":")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: return null
-        return "$callId:${cseq[0]}"
+    /** True si la respuesta contesta a una baja (REGISTER con Expires: 0) que sigue pendiente. */
+    fun isUnregisterTransaction(response: String): Boolean =
+        registrationTransactions.pending(response)?.kind == RegisterTransactions.Kind.UNREGISTER
+
+    private fun completeRegistrationTransaction(message: String) {
+        registrationTransactions.complete(message)
     }
+
+    private fun isOrphanRegisterResponse(message: String): Boolean =
+        sipCoreManager.registerPacingEnabled &&
+            RegisterTransactions.isRegisterResponse(message) &&
+            registrationTransactions.pending(message) == null
 
     /**
      * Determinar a que cuenta pertenece un mensaje SIP
      */
     private suspend fun determineAccountFromMessage(message: String): AccountInfo? {
-        registrationTransactionKey(message)?.let { key ->
-            registrationTransactions.get(key)?.let { transaction ->
-                transaction.accountInfo.registrationUsesPush.value = transaction.usesPush
-                log.d(TAG) { "REGISTER transaction resolved by Call-ID and CSeq: $key" }
-                return transaction.accountInfo
+        registrationTransactions.pending(message)?.let { transaction ->
+            if (transaction.kind == RegisterTransactions.Kind.REGISTER) {
+                transaction.owner.registrationUsesPush.value = transaction.usesPush
             }
+            log.d(TAG) { "REGISTER transaction resolved by Call-ID and CSeq: ${RegisterTransactions.keyOf(message)}" }
+            return transaction.owner
         }
-        return try {
-            log.d(TAG) { "Determining account from SIP message ${LogRedactor.summarizeSipMessage(message)}" }
-
-            val lines = message.lines()
-
-            // Buscar en To: header
-            val toLine = lines.firstOrNull { it.startsWith("To:", ignoreCase = true) }
-            log.d(TAG) { "To line found: $toLine" }
-            if (toLine != null) {
-                val username = extractUsername(toLine)
-                val domain = extractDomain(toLine)
-                log.d(TAG) { "Extracted from To -> username: $username, domain: $domain" }
-
-                if (username != null && domain != null) {
-                    val accountKey = "$username@$domain"
-                    val account = sipCoreManager.activeAccounts[accountKey]
-                    log.d(TAG) { "Looking for account key '$accountKey' in activeAccounts -> found: $account" }
-                    if (account != null) return account
-                }
-            }
-
-            // Buscar en From: header como fallback
-            val fromLine = lines.firstOrNull { it.startsWith("From:", ignoreCase = true) }
-            log.d(TAG) { "From line found: $fromLine" }
-            if (fromLine != null) {
-                val username = extractUsername(fromLine)
-                val domain = extractDomain(fromLine)
-                log.d(TAG) { "Extracted from From -> username: $username, domain: $domain" }
-
-                if (username != null && domain != null) {
-                    val accountKey = "$username@$domain"
-                    val account = sipCoreManager.activeAccounts[accountKey]
-                    log.d(TAG) { "Looking for account key '$accountKey' in activeAccounts -> found: $account" }
-                    if (account != null) return account
-                }
-            }
-
-            // Si no se puede determinar, usar la cuenta actual
-            log.d(TAG) { "No account found in To/From headers, using currentAccountInfo: ${sipCoreManager.currentAccountInfo}" }
-            sipCoreManager.currentAccountInfo
-
-        } catch (e: Exception) {
-            log.e(tag = TAG) { "Error determining account from message: ${e.message}" }
-            null
-        }
+        return resolveSipAccount(
+            message, sipCoreManager.activeAccounts, sipCoreManager.currentAccountInfo, MultiCallManager::getCall,
+        )
     }
-
-
-    private fun extractUsername(line: String): String? {
-        val regex = "sip:([^@]+)@".toRegex()
-        return regex.find(line)?.groupValues?.get(1)
-    }
-
-    private fun extractDomain(line: String): String? {
-        val regex = "@([^>;]+)".toRegex()
-        return regex.find(line)?.groupValues?.get(1)
-    }
-
 
     /**
      * Programar reconexion con backoff exponencial hibrido:
@@ -927,7 +888,7 @@ class SharedWebSocketManager(
      * Programa la renovacion de registro para una cuenta especifica.
      * Cada cuenta se auto-renueva individualmente basandose en su propio Expires
      * (puede ser 300s, 600s, 1800s, o dias en push mode).
-     * Se re-registra [RENEWAL_MARGIN_SECONDS] segundos antes del vencimiento.
+     * Se re-registra al plazo de [RegisterPacer.renewalDelayMs].
      *
      * IMPORTANTE — el bucle se RE-ARMA solo. Antes esto era un disparo unico: si el
      * re-REGISTER no salia (socket reconectando, cuenta aun no cargada) o si el 200 OK no
@@ -936,74 +897,102 @@ class SharedWebSocketManager(
      * escritorio pierde el registro tras un rato sin tocar la app (pantalla bloqueada) y solo
      * revive cuando el usuario vuelve a interactuar y algo dispara un registro nuevo.
      *
-     * Cuando el REGISTER si es confirmado, el 200 OK vuelve a llamar a esta funcion con el
-     * Expires nuevo, lo que cancela este job y arranca otro: el bucle termina por si solo en
-     * el camino feliz.
+     * Hay un solo bucle por cuenta ([RenewalPlan]): el 200 OK solo mueve su plazo y nunca corta
+     * una renovación a medias.
      */
-    @OptIn(ExperimentalTime::class)
     fun scheduleRegistrationRenewal(accountKey: String, expiresSeconds: Int) {
-        // Cancelar renovacion anterior de esta cuenta
-        renewalJobs[accountKey]?.cancel()
+        val delayMs = RegisterPacer.renewalDelayMs(expiresSeconds)
+        val deadline = RegisterClock.nowMs() + delayMs
+        val scheduled = renewals.schedule(accountKey, deadline) {
+            scope.launch { runRenewalLoop(accountKey) }
+        }
+        scheduled.replaced?.cancel()
+        log.d(tag = TAG) {
+            "[REG $accountKey] renewal scheduled: renew_in=${delayMs / 1000}s expires_granted=${expiresSeconds}s"
+        }
+    }
 
-        // Programar renovacion unos segundos antes del vencimiento
-        val delayMs = maxOf((expiresSeconds - RENEWAL_MARGIN_SECONDS) * 1000L, MIN_RENEWAL_DELAY_MS)
-
-        renewalDeadlines[accountKey] = kotlin.time.Clock.System.now().toEpochMilliseconds() + delayMs
-
-        renewalJobs[accountKey] = scope.launch {
-            log.d(tag = TAG) {
-                "[REG $accountKey] renewal scheduled: renew_in=${delayMs / 1000}s expires_granted=${expiresSeconds}s"
-            }
-            var nextDelayMs = delayMs
-            while (isActive) {
-                delay(nextDelayMs)
-
-                // renewalJobs no es thread-safe: dos 200 OK simultáneos podían dejar un bucle fuera del
-                // mapa, que nadie cancela y que renovaba cada 30 s para siempre.
-                if (renewalJobs[accountKey] !== coroutineContext[Job]) {
-                    log.w(tag = TAG) { "Renewal loop for $accountKey stops: superseded by a newer one" }
-                    return@launch
+    @OptIn(ExperimentalTime::class)
+    private suspend fun runRenewalLoop(accountKey: String) {
+        val self = currentCoroutineContext()[Job] ?: return
+        var lastMono = RegisterClock.nowMs()
+        var lastWall = kotlin.time.Clock.System.now().toEpochMilliseconds()
+        var attemptAt = Long.MAX_VALUE
+        var silentAttempts = 0
+        while (currentCoroutineContext().isActive) {
+            try {
+                val deadline = renewals.deadlineFor(accountKey, self) ?: return
+                val mono = RegisterClock.nowMs()
+                val wall = kotlin.time.Clock.System.now().toEpochMilliseconds()
+                // El plazo es monótono; el reloj de pared solo delata un reposo que el monótono no contó.
+                val slept = RenewalPlan.sleptMs(lastMono, lastWall, mono, wall)
+                lastMono = mono
+                lastWall = wall
+                val woke = slept >= RENEWAL_SLEEP_THRESHOLD_MS
+                if (woke) {
+                    log.w(tag = TAG) { "[REG $accountKey] reposo de ${slept / 1000}s detectado: renovación inmediata" }
+                    messageHandler.onClockJump()
+                }
+                val waitMs = deadline - mono
+                if (waitMs > 0 && !woke) {
+                    delay(minOf(waitMs, RENEWAL_CLOCK_CHECK_MS))
+                    continue
                 }
 
                 val account = sipCoreManager.activeAccounts[accountKey]
                 if (account == null) {
-                    // La cuenta ya no existe (logout, cuenta eliminada): no hay nada que renovar.
                     log.w(tag = TAG) { "Renewal loop for $accountKey stops: account no longer active" }
-                    return@launch
+                    renewals.finish(accountKey, self)
+                    return
                 }
 
-                val connected = isConnected()
-                val sent = if (connected) {
-                    log.d(tag = TAG) { "Renewing registration for $accountKey (expires ${expiresSeconds}s)" }
-                    runCatching { registerAccount(account, sipCoreManager.isAppInBackground) }
-                        .onFailure { e -> log.e(tag = TAG) { "Renewal REGISTER threw for $accountKey: ${e.message}" } }
-                        .getOrDefault(false)
+                // Un socket que dice estar vivo pero no contesta a dos renovaciones seguidas se reabre.
+                val silent = messageHandler.registerSentWithoutResponseSince(accountKey, attemptAt)
+                silentAttempts = if (silent) silentAttempts + 1 else 0
+                attemptAt = mono
+                if (silentAttempts >= RENEWAL_SILENT_ATTEMPTS_BEFORE_RECONNECT && !mustKeepSocketForCall()) {
+                    log.w(tag = TAG) {
+                        "[REG $accountKey] $silentAttempts renovaciones sin ninguna respuesta: se reabre el socket"
+                    }
+                    silentAttempts = 0
+                    attemptAt = Long.MAX_VALUE
+                    forceReconnect()
+                    renewals.afterAttempt(accountKey, self, deadline, RegisterClock.nowMs() + RENEWAL_RETRY_DELAY_MS)
+                    continue
+                }
+
+                val sent = if (isConnected()) {
+                    log.d(tag = TAG) { "Renewing registration for $accountKey" }
+                    registerAccount(account, sipCoreManager.isAppInBackground, RegisterPacer.Reason.RENEWAL)
                 } else {
                     log.w(tag = TAG) { "Cannot renew $accountKey now: socket not connected" }
                     false
                 }
 
-                nextDelayMs = if (sent) {
-                    // Enviado: si el 200 OK llega, reprograma y cancela este bucle. Si no llega,
-                    // este reintento es la red de seguridad.
-                    RENEWAL_CONFIRMATION_TIMEOUT_MS
-                } else {
-                    RENEWAL_RETRY_DELAY_MS
-                }
+                // Si el 200 OK llega, mueve el plazo; si no, este reintento es la red de seguridad.
+                val retryMs = if (sent) RENEWAL_CONFIRMATION_TIMEOUT_MS else RENEWAL_RETRY_DELAY_MS
+                renewals.afterAttempt(accountKey, self, deadline, RegisterClock.nowMs() + retryMs)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.e(tag = TAG) { "Renewal loop for $accountKey failed and keeps running: ${e.message}" }
+                delay(RENEWAL_RETRY_DELAY_MS)
             }
         }
+    }
+
+    internal fun cancelRenewal(accountKey: String) {
+        renewals.cancel(accountKey)?.cancel()
     }
 
     /**
      * Cancela todas las renovaciones programadas (al desconectar)
      */
     fun cancelAllRenewals(reason: String = "unspecified") {
-        val keys = renewalJobs.keys.toList()
-        renewalJobs.values.forEach { it.cancel() }
-        renewalJobs.clear()
-        renewalDeadlines.clear()
-        if (keys.isNotEmpty()) {
-            log.w(tag = TAG) { "[REG] renewal jobs CANCELLED for $keys by=$reason" }
+        val cancelled = renewals.cancelAll()
+        cancelled.values.forEach { it.cancel() }
+        if (cancelled.isNotEmpty()) {
+            log.w(tag = TAG) { "[REG] renewal jobs CANCELLED for ${cancelled.keys} by=$reason" }
         }
     }
 

@@ -4,6 +4,7 @@ import com.eddyslarez.kmpsiprtc.data.database.DatabaseManager
 import com.eddyslarez.kmpsiprtc.data.models.AccountInfo
 import com.eddyslarez.kmpsiprtc.data.models.RegistrationState
 import com.eddyslarez.kmpsiprtc.platform.log
+import com.eddyslarez.kmpsiprtc.services.sip.RegisterClock
 import com.eddyslarez.kmpsiprtc.utils.ConcurrentMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -37,6 +38,7 @@ class RegistrationGuardianManager(
         private const val QUICK_RETRY_DELAY = 1_000L
         private const val NORMAL_RETRY_DELAY = 5_000L
         private const val MAX_RETRY_DELAY = 60_000L
+        private const val STUCK_IN_PROGRESS_MS = 30_000L
         private const val REGISTRATION_TIMEOUT = 30_000L // â¬…ï¸ Aumentado a 30 segundos
     }
 
@@ -48,6 +50,7 @@ class RegistrationGuardianManager(
     private val retryCounters = ConcurrentMap<String, Int>()
     private val lastRetryTimestamp = ConcurrentMap<String, Long>()
     private val registrationInProgress = ConcurrentMap<String, Boolean>()
+    private val inProgressSince = ConcurrentMap<String, Long>()
 
     // âœ… NUEVO: Tracking de confirmaciones por cuenta
     private val registrationConfirmations = ConcurrentMap<String, CompletableDeferred<Boolean>>()
@@ -137,6 +140,7 @@ class RegistrationGuardianManager(
     private suspend fun checkAndFixAccountHealth(accountKey: String, accountInfo: AccountInfo) {
         val currentState = sipCoreManager.getRegistrationState(accountKey)
         val isWebSocketHealthy = sipCoreManager.sharedWebSocketManager.isWebSocketHealthy()
+        if (currentState != RegistrationState.IN_PROGRESS) inProgressSince.remove(accountKey)
 
         log.d(tag = TAG) {
             "ðŸ” Health check for $accountKey: state=$currentState, " +
@@ -153,6 +157,17 @@ class RegistrationGuardianManager(
             registrationInProgress.remove(accountKey)
             retryCounters.remove(accountKey)
 
+            return
+        }
+
+        if (!isWebSocketHealthy && accountInfo.isRegistered.value && currentState == RegistrationState.OK) {
+            // La cuenta está bien pero su socket no: se reabre y cada cuenta renueva por el nuevo.
+            if (sipCoreManager.sharedWebSocketManager.mustKeepSocketForCall()) {
+                log.w(tag = TAG) { "WebSocket unhealthy with $accountKey registered - kept open: a call is in progress" }
+                return
+            }
+            log.w(tag = TAG) { "WebSocket unhealthy with $accountKey registered - forcing reconnection" }
+            sipCoreManager.sharedWebSocketManager.forceReconnect()
             return
         }
 
@@ -173,6 +188,10 @@ class RegistrationGuardianManager(
                 log.w(tag = TAG) { "ðŸ”Œ WebSocket unhealthy but account thinks it's registered" }
                 true
             }
+            currentState == RegistrationState.OK && !accountInfo.isRegistered.value -> {
+                log.w(tag = TAG) { "Account $accountKey is OK but its binding is not confirmed - needs registration" }
+                true
+            }
             else -> false
         }
 
@@ -181,11 +200,34 @@ class RegistrationGuardianManager(
         }
     }
 
-    @OptIn(ExperimentalTime::class)
+    /** IN_PROGRESS caduca: visto en dos revisiones seguidas con [STUCK_IN_PROGRESS_MS] entre ellas, se recupera. */
     private suspend fun isStuckInProgress(accountKey: String): Boolean {
-        val lastRetry = lastRetryTimestamp.get(accountKey) ?: 0L
-        val timeSinceLastRetry = kotlin.time.Clock.System.now().toEpochMilliseconds() - lastRetry
-        return timeSinceLastRetry > 30_000L
+        val now = RegisterClock.nowMs()
+        val since = inProgressSince.get(accountKey)
+        if (since == null) {
+            inProgressSince.put(accountKey, now)
+            return false
+        }
+        return now - since >= STUCK_IN_PROGRESS_MS
+    }
+
+    /** La cuenta se retira: su recuperación en curso se corta y, si vuelve a añadirse, empieza limpia. */
+    suspend fun forgetAccount(accountKey: String) {
+        accountMonitorJobs.get(accountKey)?.cancel()
+        accountMonitorJobs.remove(accountKey)
+        registrationInProgress.remove(accountKey)
+        retryCounters.remove(accountKey)
+        lastRetryTimestamp.remove(accountKey)
+        inProgressSince.remove(accountKey)
+    }
+
+    /** La cuenta que aún hay que registrar, o null si ya está registrada o la app dejó de pedirla. */
+    private fun accountNeedingRecovery(accountKey: String): AccountInfo? {
+        if (!sipCoreManager.requestedAccounts.isRequested(accountKey)) return null
+        val account = sipCoreManager.activeAccounts[accountKey] ?: return null
+        val converged = account.isRegistered.value &&
+            sipCoreManager.getRegistrationState(accountKey) == RegistrationState.OK
+        return if (converged) null else account
     }
 
     private fun startAccountRecovery(accountKey: String, accountInfo: AccountInfo) {
@@ -218,11 +260,9 @@ class RegistrationGuardianManager(
     ) {
         var attemptNumber = retryCounters.get(accountKey) ?: 0
 
-        while (
-            isActive &&
-            !accountInfo.isRegistered.value &&
-            sipCoreManager.requestedAccounts.isRequested(accountKey)
-        ) {
+        while (isActive) {
+            // Siempre la cuenta vigente: la app puede haberla sustituido (otra contraseña) con el bucle vivo.
+            val accountInfo = accountNeedingRecovery(accountKey) ?: break
             attemptNumber++
             retryCounters.put(accountKey, attemptNumber)
             lastRetryTimestamp.put(accountKey, Clock.System.now().toEpochMilliseconds())
@@ -293,6 +333,8 @@ class RegistrationGuardianManager(
                         RegistrationState.FAILED
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 log.e(tag = TAG) {
                     "ðŸ’¥ [$accountKey] Error in recovery attempt #$attemptNumber: ${e.message}"

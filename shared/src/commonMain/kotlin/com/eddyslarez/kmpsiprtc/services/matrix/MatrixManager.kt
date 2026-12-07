@@ -898,7 +898,7 @@ class MatrixManager(
 
             // El userId de /auth y la identidad del token deben describir la misma
             // cuenta. No tocar el cliente ni el store local si no coinciden.
-            if (':' in userId && userId != resolvedUserId) {
+            if (!tokenOwnerMatches(userId, resolvedUserId)) {
                 val error = IllegalStateException(
                     "Matrix auth userId no coincide con whoami (auth=$userId, whoami=$resolvedUserId)"
                 )
@@ -2106,7 +2106,7 @@ class MatrixManager(
             CallStateManager.incomingCallReceived(callId, senderId, callData)
 
             // Notificar a SipCoreManager para que dispare la UI de llamada entrante
-            sipCoreManager?.notifyCallStateChanged(CallState.INCOMING_RECEIVED)
+            sipCoreManager?.sipCallbacks?.onIncomingCall(callData)
 
             // Notificar listeners legacy de Matrix
             callEventListener?.onIncomingCall(call)

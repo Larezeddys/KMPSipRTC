@@ -108,7 +108,7 @@ class BootRegistrationManager(
                         usePersistentRegistrationIdentity(dbAccount.id)
                         token.value = dbAccount.pushToken ?: ""
                         provider.value = dbAccount.pushProvider ?: "fcm"
-                        userAgent.value = sipCoreManager.userAgent() + " Push"
+                        userAgent.value = sipCoreManager.recoveryUserAgent()
                         isRegistered.value = false // Siempre empezar como no registrado
                     }
 
@@ -250,7 +250,9 @@ class BootRegistrationManager(
 
         try {
             // 1. Verificar que WebSocket esta saludable antes de registrar
-            if (!sipCoreManager.sharedWebSocketManager.isWebSocketHealthy()) {
+            if (!sipCoreManager.sharedWebSocketManager.isWebSocketHealthy() &&
+                !sipCoreManager.sharedWebSocketManager.mustKeepSocketForCall()
+            ) {
                 log.w(tag = TAG) { "WebSocket not healthy for $accountKey, attempting reconnect" }
                 sipCoreManager.sharedWebSocketManager.forceReconnect()
                 kotlinx.coroutines.delay(2000)
@@ -261,7 +263,7 @@ class BootRegistrationManager(
             }
 
             // 2. Enviar registro en modo push (siempre push al boot)
-            sipCoreManager.messageHandler.sendRegister(accountInfo, true)
+            sipCoreManager.messageHandler.sendRegister(accountInfo, sipCoreManager.recoveryBackgroundMode)
 
             // 4. Esperar confirmación de registro
             return waitForRegistrationConfirmation(accountKey)
@@ -431,7 +433,7 @@ private fun SipCoreManager.scheduleFailedAccountRetries(failedAccounts: Set<Stri
             val accountInfo = activeAccounts[accountKey]
             if (accountInfo != null) {
                 try {
-                    val success = safeRegister(accountInfo, true)
+                    val success = safeRegister(accountInfo, recoveryBackgroundMode)
                     if (!success) {
                         log.w(tag = "SipCoreManager") { "Retry failed for $accountKey" }
                     }

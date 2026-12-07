@@ -94,14 +94,14 @@ object SipMessageParser {
         if (!directHeader.isNullOrEmpty()) return directHeader
 
         // Soporte de cabeceras compactas SIP (RFC 3261)
-        if (headerName.equals("Call-ID", ignoreCase = true)) {
-            val compact = lines.firstOrNull { it.startsWith("i:", ignoreCase = true) }
-                ?.substringAfter(':')
-                ?.trim()
-            if (!compact.isNullOrEmpty()) return compact
+        val compact = when (headerName.lowercase()) {
+            "call-id" -> "i"
+            "from" -> "f"
+            "to" -> "t"
+            else -> return ""
         }
-
-        return ""
+        return lines.firstOrNull { it.startsWith("$compact:", ignoreCase = true) }
+            ?.substringAfter(':')?.trim().orEmpty()
     }
 
     /**
@@ -168,5 +168,56 @@ object SipMessageParser {
         // If no Expires header, look in Contact: <...>;expires=X
         val contactExpiresMatch = Regex("Contact:.*?expires=(\\d+)").find(message)
         return contactExpiresMatch?.groupValues?.get(1)?.toIntOrNull() ?: 3600 // Default 1 hour
+    }
+
+    private val EXPIRES_PARAM = Regex(";\\s*expires\\s*=\\s*(\\d+)", RegexOption.IGNORE_CASE)
+
+    /**
+     * Plazo concedido a nuestro binding en un 200 OK a REGISTER, en segundos: el `expires` de nuestro
+     * Contact; si no aparece, la cabecera Expires y después el primer Contact con plazo. Un 0 nunca
+     * vale: es un binding que el registrar retira. Null si no hay ningún plazo positivo.
+     */
+    fun grantedExpiresSeconds(response: String, ownContact: String): Int? {
+        val lines = response.split("\r\n", "\n")
+        val contacts = lines
+            .filter { it.startsWith("Contact:", ignoreCase = true) || it.startsWith("m:", ignoreCase = true) }
+            .flatMap { splitContacts(it.substringAfter(':')) }
+        val own = contacts.firstOrNull { ownContact.isNotEmpty() && it.contains(ownContact, ignoreCase = true) }
+        own?.let { contactExpires(it) }?.let { return it }
+        lines.firstOrNull { it.startsWith("Expires:", ignoreCase = true) }
+            ?.substringAfter(':')?.trim()?.toIntOrNull()
+            ?.takeIf { it > 0 }
+            ?.let { return it }
+        return contacts.firstNotNullOfOrNull { contactExpires(it) }
+    }
+
+    private val QUOTED_STRING = Regex("\"[^\"]*\"")
+
+    private fun contactExpires(contact: String): Int? {
+        val unquoted = contact.replace(QUOTED_STRING, "")
+        val params = if ('<' in unquoted) unquoted.substringAfter('>', "") else unquoted
+        return EXPIRES_PARAM.find(params)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 }
+    }
+
+    private fun splitContacts(value: String): List<String> {
+        val parts = mutableListOf<String>()
+        val current = StringBuilder()
+        var inAngle = false
+        var inQuotes = false
+        for (char in value) {
+            when {
+                char == '"' && !inAngle -> inQuotes = !inQuotes
+                char == '<' && !inQuotes -> inAngle = true
+                char == '>' && !inQuotes -> inAngle = false
+            }
+            if (char == ',' && !inAngle && !inQuotes) {
+                parts += current.toString().trim()
+                current.clear()
+            } else {
+                current.append(char)
+            }
+        }
+        if (current.isNotBlank()) parts += current.toString().trim()
+        return parts
     }
 }

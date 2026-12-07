@@ -4,12 +4,9 @@ import dev.onvoid.webrtc.media.audio.AudioDeviceModule
 import dev.onvoid.webrtc.media.audio.AudioLayer
 import dev.onvoid.webrtc.media.audio.AudioSink
 import kotlin.math.abs
-import dev.onvoid.webrtc.media.audio.AudioDevice as RtcAudioDevice
 
 /**
- * Nivel del micrófono medido por el mismo camino que las llamadas: un ADM de WebRTC con la misma
- * capa de audio y la misma regla de elección de dispositivo ([AudioRouteResolver]), así que la prueba
- * de ajustes oye exactamente el micrófono que oiría una llamada.
+ * Mide el nivel de un dispositivo de captura explícito con el ADM de WebRTC.
  */
 class DesktopMicrophoneLevelMeter {
     private val lock = Any()
@@ -26,13 +23,10 @@ class DesktopMicrophoneLevelMeter {
             val adm = AudioDeviceModule(audioLayer())
             try {
                 val devices = runCatching { adm.recordingDevices.orEmpty().filterNotNull() }.getOrDefault(emptyList())
-                val systemDefault = DesktopAudioDevices.defaultCaptureDevice()
-                val candidates = devices.map {
-                    RouteCandidate(DesktopAudioDevices.idOf(it), it.name.orEmpty(), DesktopAudioDevices.isDefault(it, systemDefault))
+                val chosen = deviceId?.let { id ->
+                    checkNotNull(devices.singleOrNull { DesktopAudioDevices.idOf(it) == id }
+                        ?: devices.singleOrNull { it.name == id }) { "Selected microphone unavailable" }
                 }
-                val decision = AudioRouteResolver.resolve(deviceId, candidates, admPinned = false, currentId = null)
-                val chosen: RtcAudioDevice? = (decision as? RouteDecision.UseDevice)
-                    ?.let { use -> devices.firstOrNull { DesktopAudioDevices.idOf(it) == use.device.id } }
                 chosen?.let { adm.setRecordingDevice(it) }
                 adm.setAudioSink(LevelSink(onLevel))
                 adm.initRecording()
@@ -42,8 +36,7 @@ class DesktopMicrophoneLevelMeter {
                 DesktopAudioLog.info(
                     "microphone test started on " +
                         (chosen?.let { DesktopAudioLog.describe(it.name, DesktopAudioDevices.idOf(it)) }
-                            ?: "system default ${DesktopAudioLog.describe(systemDefault?.name, systemDefault?.let { DesktopAudioDevices.idOf(it) })}") +
-                        " reason=${decision.reason}"
+                            ?: "system default")
                 )
             } catch (t: Throwable) {
                 runCatching { adm.stopRecording() }

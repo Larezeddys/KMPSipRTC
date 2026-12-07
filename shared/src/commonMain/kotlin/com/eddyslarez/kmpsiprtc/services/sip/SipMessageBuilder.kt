@@ -19,6 +19,10 @@ object SipMessageBuilder {
     private const val UNREGISTER_EXPIRES = 0
     private const val TAG = "SipMessageBuilder"
 
+    /** Plazo que pide un alta: en primer plano, como mínimo el Min-Expires de un 423 anterior. */
+    fun registerExpires(isPush: Boolean, minExpires: Int): Int =
+        if (isPush) PUSH_EXPIRES else maxOf(DEFAULT_EXPIRES, minExpires)
+
     /**
      * Build REGISTER message with optional push notification support
      *
@@ -101,7 +105,7 @@ object SipMessageBuilder {
         if (isAppInBackground) {
             builder.append(";+sip.pnsreg")
         }
-        val expires = if (isAppInBackground) PUSH_EXPIRES else DEFAULT_EXPIRES
+        val expires = registerExpires(isAppInBackground, accountInfo.minRegisterExpires.value)
         builder.append(";expires=$expires\r\n")
         builder.append("Expires: $expires\r\n")
 

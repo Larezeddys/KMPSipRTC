@@ -38,6 +38,7 @@ import com.eddyslarez.kmpsiprtc.services.matrix.MatrixUserPresence
 import com.eddyslarez.kmpsiprtc.services.matrix.MatrixUserProfile
 import com.eddyslarez.kmpsiprtc.services.matrix.ReactionInfo
 import com.eddyslarez.kmpsiprtc.services.unified.UnifiedCallInfo
+import com.eddyslarez.kmpsiprtc.services.unified.CallType
 import com.eddyslarez.kmpsiprtc.services.unified.UnifiedCallRouter
 import kotlinx.datetime.Instant
 import kotlinx.datetime.TimeZone
@@ -614,10 +615,14 @@ class KmpSipRtc private constructor() {
                     notifyRegistrationStateChanged(state, username, domain)
                 }
 
-                override fun onIncomingCall(callerNumber: String, callerName: String?) {
-                    log.d(tag = TAG) { "Internal callback: onIncomingCall from $callerNumber" }
-                    val callInfo = createIncomingCallInfoFromCurrentCall(callerNumber, callerName)
-                    notifyIncomingCall(callInfo)
+                override fun onIncomingCall(call: CallData) {
+                    notifyIncomingCall(IncomingCallInfo(
+                        callId = call.callId,
+                        callerNumber = call.from,
+                        callerName = call.remoteDisplayName.takeIf { it.isNotEmpty() },
+                        targetAccount = call.localAccountName(),
+                        timestamp = call.startTime,
+                    ))
                 }
 
                 override fun onIncomingCallCancelled(
@@ -705,7 +710,7 @@ class KmpSipRtc private constructor() {
                             CallState.CONNECTED -> notifyCallConnected(info)
                             CallState.OUTGOING_RINGING -> notifyCallRinging(info)
                             CallState.OUTGOING_INIT -> notifyCallInitiated(info)
-                            CallState.INCOMING_RECEIVED -> handleIncomingCall()
+                            CallState.INCOMING_RECEIVED -> handleIncomingCall(info)
                             CallState.ENDED -> {
                                 incomingCallSystemAudio.set(info.callId, managed = false)
                                 val reason = mapErrorReasonToCallEndReason(stateInfo.errorReason)
@@ -751,28 +756,17 @@ class KmpSipRtc private constructor() {
     private fun determineAccountKeyFromCallInfo(callInfo: CallInfo): String? {
         val manager = sipCoreManager ?: return null
 
-        // Primero intentar obtener desde la cuenta actual
-        val currentAccount = manager.currentAccountInfo
-        if (currentAccount != null) {
-            val accountKey = "${currentAccount.username}@${currentAccount.domain}"
-            log.d(tag = TAG) { "Determined account key from current account: $accountKey" }
-            return accountKey
+        val data = MultiCallManager.getCall(callInfo.callId)
+        if (data != null) {
+            if (data.callType == CallType.MATRIX_INTERNAL) return null
+            return manager.activeAccounts.ownerOf(data)?.let { "${it.username}@${it.domain}" }
         }
-
-        // Si no hay cuenta actual, intentar determinar desde localAccount en CallInfo
-        if (callInfo.localAccount.isNotEmpty()) {
-            val registeredAccounts = manager.getAllRegisteredAccountKeys()
-            val matchingAccount =
-                registeredAccounts.find { it.startsWith("${callInfo.localAccount}@") }
-            if (matchingAccount != null) {
-                log.d(tag = TAG) { "Determined account key from CallInfo localAccount: $matchingAccount" }
-                return matchingAccount
-            }
-        }
-
-        log.w(tag = TAG) { "Could not determine specific account key for call ${callInfo.callId}" }
-        return null
+        return manager.activeAccounts.keys.singleOrNull { it.substringBefore('@') == callInfo.localAccount }
     }
+    private fun CallData.localAccountName(): String =
+        if (callType == CallType.MATRIX_INTERNAL) sipCoreManager?.currentAccountInfo?.username.orEmpty()
+        else getLocalParty()
+
     // === SISTEMA DE NOTIFICACIONES ===
 
     /**
@@ -1201,43 +1195,21 @@ class KmpSipRtc private constructor() {
     /**
      * Maneja llamada entrante (SIP o Matrix)
      */
-    private fun handleIncomingCall() {
-
-        // Las llamadas MATRIX no dependen de SipCoreManager: el guard duro
-        // `?: return` perdia el evento Incoming cuando el core SIP no estaba
-        // disponible. Ahora manager es opcional y el fallback de MultiCallManager
-        // cubre el caso Matrix-only.
-        val manager = sipCoreManager
-        val account = manager?.currentAccountInfo
-
-        // Buscar callData en AccountInfo o en MultiCallManager (para llamadas Matrix)
-        val callData = account?.currentCallData?.value
-            ?: MultiCallManager.getAllCalls().firstOrNull { it.direction == CallDirections.INCOMING }
-            ?: return
-
-        val currentAccount = manager?.currentAccountInfo
-        if (currentAccount != null) {
-            val accountKey = "${currentAccount.username}@${currentAccount.domain}"
-            log.d(tag = TAG) { "Determined account key from current account: $accountKey" }
-
-            // Marcar llamada activa en PushModeManager para bloquear transicion a FOREGROUND
-            // si el usuario acepta la llamada desde CallKit (UIApplicationDidBecomeActiveNotification
-            // dispara antes que el SIP INVITE llegue, causando race condition)
+    private fun handleIncomingCall(info: CallInfo) {
+        val accountKey = determineAccountKeyFromCallInfo(info)
+        if (accountKey != null) {
             pushModeManager?.setCallActive(true)
-
             internalScope.launch {
-                sipCoreManager!!.callLifecycleManager.onIncomingCallReceived(accountKey)
+                sipCoreManager?.callLifecycleManager?.onIncomingCallReceived(accountKey)
             }
         }
-        val callInfo = IncomingCallInfo(
-            callId = callData.callId,
-            callerNumber = callData.from,
-            callerName = callData.remoteDisplayName.takeIf { it.isNotEmpty() },
-            targetAccount = account?.username ?: "",
-            timestamp = callData.startTime
-        )
-
-        notifyIncomingCall(callInfo)
+        notifyIncomingCall(IncomingCallInfo(
+            callId = info.callId,
+            callerNumber = info.phoneNumber,
+            callerName = info.displayName,
+            targetAccount = info.localAccount,
+            timestamp = info.startTime,
+        ))
     }
 
     fun isIncomingCallFromPushPending(): Boolean =
@@ -1294,24 +1266,6 @@ class KmpSipRtc private constructor() {
     /**
      * Crea información de llamada entrante desde la llamada actual
      */
-    @OptIn(ExperimentalTime::class)
-    private fun createIncomingCallInfoFromCurrentCall(
-        callerNumber: String,
-        callerName: String?
-    ): IncomingCallInfo {
-        val manager = sipCoreManager
-        val account = manager?.currentAccountInfo
-        val callData = account?.currentCallData?.value
-
-        return IncomingCallInfo(
-            callId = callData?.callId ?: generateCallId(),
-            callerNumber = callerNumber,
-            callerName = callerName,
-            targetAccount = account?.username ?: "",
-            timestamp = callData?.startTime ?: kotlin.time.Clock.System.now().toEpochMilliseconds()
-        )
-    }
-
     // === MÉTODOS AUXILIARES ===
 
     /**
@@ -1322,10 +1276,9 @@ class KmpSipRtc private constructor() {
         val manager = sipCoreManager ?: return null
         val calls = MultiCallManager.getAllCalls()
         val callData = calls.find { it.callId == stateInfo.callId }
-            ?: manager.currentAccountInfo?.currentCallData?.value
+            ?: manager.currentAccountInfo?.currentCallData?.value?.takeIf { stateInfo.callId.isEmpty() || it.callId == stateInfo.callId }
             ?: return null
 
-        val account = manager.currentAccountInfo ?: return null
         val currentCall = calls.size == 1 &&
                 stateInfo.state != CallState.ENDED &&
                 stateInfo.state != CallState.ERROR &&
@@ -1343,7 +1296,7 @@ class KmpSipRtc private constructor() {
                     .toEpochMilliseconds() - callData.startTime else 0,
                 isOnHold = callData.isOnHold ?: false,
                 isMuted = manager.webRtcManager.isMuted(),
-                localAccount = account.username,
+                localAccount = callData.localAccountName(),
                 codec = null,
                 state = stateInfo.state,
                 isCurrentCall = currentCall
@@ -1360,9 +1313,9 @@ class KmpSipRtc private constructor() {
     @OptIn(ExperimentalTime::class)
     private fun getCurrentCallInfo(): CallInfo? {
         val manager = sipCoreManager ?: return null
-        val account = manager.currentAccountInfo ?: return null
         val calls = MultiCallManager.getAllCalls()
-        val callData = calls.firstOrNull() ?: account.currentCallData.value ?: return null
+        val activeId = CallStateManager.getCurrentState().callId
+        val callData = calls.find { it.callId == activeId } ?: manager.currentAccountInfo?.currentCallData?.value ?: calls.firstOrNull() ?: return null
 
         val currentCall = calls.size == 1 &&
                 CallStateManager.getCurrentState().let { state ->
@@ -1385,7 +1338,7 @@ class KmpSipRtc private constructor() {
                     .toEpochMilliseconds() - manager.callStartTimeMillis else 0,
                 isOnHold = callData.isOnHold ?: false,
                 isMuted = manager.webRtcManager.isMuted(),
-                localAccount = account.username,
+                localAccount = callData.localAccountName(),
                 codec = null,
                 state = currentState.state,
                 isCurrentCall = currentCall
@@ -1766,7 +1719,6 @@ class KmpSipRtc private constructor() {
         checkInitialized()
         return MultiCallManager.getAllCalls().mapNotNull { callData ->
             try {
-                val account = sipCoreManager?.currentAccountInfo ?: return@mapNotNull null
                 val allActiveCalls = MultiCallManager.getActiveCalls()
                 val callState = CallStateManager.getStateForCall(callData.callId)?.state
                 // Con una sola llamada activa, es la "actual" si no está terminada.
@@ -1792,7 +1744,7 @@ class KmpSipRtc private constructor() {
                         .toEpochMilliseconds() - callData.startTime else 0,
                     isOnHold = callData.isOnHold ?: false,
                     isMuted = sipCoreManager?.webRtcManager?.isMuted() ?: false,
-                    localAccount = account.username,
+                    localAccount = callData.localAccountName(),
                     codec = null,
                     state = callState,
                     isCurrentCall = isCurrentCall
